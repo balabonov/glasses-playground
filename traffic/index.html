@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,shrink-to-fit=no">
+<meta name="application-name" content="Traffic">
+<meta name="description" content="Traffic incidents and road speeds around you, sized for Meta Ray-Ban Display.">
+<title>Traffic</title>
+<style>
+  /* Additive display: black is see-through. Keep backgrounds black and text bright. */
+  :root { --fg:#fff; --dim:#9aa; --accent:#5ff; --warn:#fc5; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:#000; color:var(--fg); height:100%; overflow:hidden;
+    font:22px/1.2 system-ui,-apple-system,sans-serif; touch-action:none; user-select:none; }
+  .view { position:absolute; inset:0; display:none; }
+  .view.on { display:block; }
+
+  /* ---- List view ---- */
+  #head { position:absolute; left:14px; right:14px; top:10px; display:flex; align-items:baseline; gap:10px; }
+  #title { font-size:28px; font-weight:800; }
+  #radius { font-size:22px; color:var(--accent); font-weight:700; }
+  #where { margin-left:auto; font-size:14px; color:var(--dim); text-align:right; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; max-width:300px; }
+  #summary { position:absolute; left:14px; right:14px; top:48px; font-size:17px; color:var(--dim);
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #list { position:absolute; left:8px; right:8px; top:78px; bottom:34px; overflow:hidden; }
+  .it { padding:8px 10px; border-radius:10px; border:2px solid transparent; margin-bottom:6px; }
+  .it.sel { border-color:var(--accent); background:#0a1a1a; }
+  .l1 { display:flex; align-items:baseline; gap:10px; }
+  .tag { font-size:15px; font-weight:800; letter-spacing:.5px; padding:1px 6px; border:2px solid; border-radius:6px; }
+  .road { font-size:24px; font-weight:700; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+  .delay { margin-left:auto; font-size:24px; font-weight:800; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .l2 { font-size:19px; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .l3 { font-size:16px; color:var(--dim); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .it:not(.sel) .l3 { display:none; }   /* details only on the selected row, so more rows fit */
+  .grp { font-size:14px; color:var(--dim); text-transform:uppercase; letter-spacing:1px; margin:10px 10px 4px; }
+  #empty { position:absolute; left:30px; right:30px; top:200px; text-align:center; font-size:24px; line-height:1.4; display:none; }
+  #empty small { display:block; font-size:16px; color:var(--dim); margin-top:10px; }
+  #foot { position:absolute; left:14px; right:14px; bottom:8px; display:flex; font-size:14px; color:var(--dim); }
+  #foot span:last-child { margin-left:auto; }
+
+  /* ---- Map view ---- */
+  #map { position:absolute; inset:0; overflow:hidden; }
+  .layer { position:absolute; inset:0; }
+  .layer img { position:absolute; pointer-events:none; }
+  #base.osm { filter:invert(1) hue-rotate(180deg) saturate(.35) brightness(.55) contrast(1.15); }
+  #flow { opacity:.95; }
+  #lines { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
+  .mk { position:absolute; width:30px; height:30px; margin:-15px 0 0 -15px; border-radius:50%; border:3px solid;
+    background:#000; font:800 15px/24px system-ui,sans-serif; text-align:center; }
+  .mk.sel { width:40px; height:40px; margin:-20px 0 0 -20px; line-height:34px; font-size:19px; box-shadow:0 0 0 3px var(--accent); }
+  #me { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%;
+    border:3px solid var(--accent); box-shadow:0 0 0 2px #000; }
+  #me::after { content:""; position:absolute; inset:4px; border-radius:50%; background:var(--accent); }
+  .hud { position:absolute; left:10px; right:10px; text-shadow:0 0 4px #000, 0 0 2px #000; }
+  #mtop { top:8px; background:rgba(0,0,0,.75); border-radius:10px; padding:6px 10px; }
+  #mtop .l3 { display:block; }
+  #mbot { bottom:10px; display:flex; align-items:flex-end; gap:10px; font-size:14px; color:var(--dim); }
+  #flowKey { display:flex; align-items:center; gap:6px; }
+  #flowKey i { display:inline-block; width:22px; height:6px; border-radius:3px; }
+  #scale { margin-left:auto; display:flex; flex-direction:column; align-items:flex-end; }
+  #scaleBar { height:6px; border:2px solid var(--fg); border-top:0; margin-top:2px; }
+
+  #status { position:absolute; left:0; right:0; bottom:40px; text-align:center; font-size:17px;
+    color:var(--warn); text-shadow:0 0 4px #000; pointer-events:none; }
+  #help { position:absolute; inset:0; background:rgba(0,0,0,.94); display:none; padding:30px 32px;
+    font-size:19px; line-height:1.45; }
+  #help.on { display:block; }
+  #help b { color:var(--accent); }
+  #help small { display:block; color:var(--dim); font-size:15px; line-height:1.35; margin-top:10px; }
+  #attr { position:absolute; right:6px; bottom:0; font-size:9px; color:#556; }
+</style>
+</head>
+<body>
+<div class="view on" id="listv">
+  <div id="head"><span id="title">Traffic</span><span id="radius"></span><span id="where">Locating…</span></div>
+  <div id="summary"></div>
+  <div id="list"></div>
+  <div id="empty"></div>
+  <div id="foot"><span id="updated"></span><span id="pos"></span></div>
+</div>
+<div class="view" id="mapv">
+  <div id="map">
+    <div class="layer" id="base"></div>
+    <div class="layer" id="flow"></div>
+    <svg id="lines"></svg>
+    <div class="layer" id="marks"></div>
+    <div id="me"></div>
+  </div>
+  <div class="hud" id="mtop"></div>
+  <div class="hud" id="mbot">
+    <span id="flowKey"><span>flow</span><i style="background:#3c3"></i><i style="background:#fc3"></i><i style="background:#f33"></i><i style="background:#a00"></i><span>stopped</span></span>
+    <span id="scale"><span id="scaleTxt"></span><span id="scaleBar"></span></span>
+  </div>
+</div>
+<div id="status"></div>
+<div id="help">
+  <b>List</b>: swipe up / down to pick an incident, swipe left / right to change the radius,
+  pinch (tap) to see it on the map.<br>
+  <b>Map</b>: swipe up / down to zoom, left / right for the previous / next incident,
+  pinch to go back to the list.<br>
+  <b>Long press</b>: this help.
+  <small>Roadworks and lane closures are listed after live problems (crashes, jams, closures).
+  The list refreshes every 3 minutes while open.</small>
+  <small>No location? Allow it in this app's menu &gt; Permissions, and set iPhone Settings &gt;
+  Meta AI &gt; Location to Always with Precise on.</small>
+  <small>Info only. Don't read this while driving.</small>
+</div>
+<div id="attr" style="display:none">Traffic © TomTom · Map © OpenStreetMap contributors</div>
+<script>
+(() => {
+  // ---- Config ----------------------------------------------------------------
+  // Data: TomTom Traffic API (Orbis). Two ways to reach it, set once in the URL hash and
+  // remembered in localStorage on the glasses (never in this public repo):
+  //   #relay=https://your-worker.workers.dev  Cloudflare Worker holds the key and caches (preferred)
+  //   #key=YOUR_TOMTOM_KEY                     straight to TomTom from the glasses
+  //   #demo=1                                  fake incidents around Flint, no key needed
+  //   #reset                                   forget the saved relay / key
+  const TT = 'https://api.tomtom.com/maps/orbis/traffic';
+  const FIELDS = '{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,'
+    + 'events{description},startTime,endTime,from,to,length,delay,roadNumbers}}}';
+  const OSM = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  const RADII = [5, 10, 25];                  // miles, client-side filter on one fetch
+  const FETCH_MI = 27;                        // half-width of the fetched box (TomTom max area 10,000 km²)
+  const REFRESH_MS = 3 * 60_000;              // ~20 calls/hour of use; free tier is 2,500 a month
+  const TILE = 384, ZMIN = 9, ZMAX = 16;      // 256 px tiles drawn at 1.5x for legibility
+  const FALLBACK = { lat: 43.0125, lon: -83.6875 };
+
+  const $ = s => document.querySelector(s);
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const store = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
+  const load = k => { try { return localStorage.getItem(k); } catch { return null; } };
+  if (hash.has('reset')) { store('traffic.relay'); store('traffic.key'); }
+  if (hash.get('relay')) { store('traffic.relay', hash.get('relay').replace(/\/+$/, '')); store('traffic.key'); }
+  if (hash.get('key')) { store('traffic.key', hash.get('key')); store('traffic.relay'); }
+  const relay = load('traffic.relay'), key = load('traffic.key');
+  const demo = hash.get('demo') === '1';
+  const flowStyle = hash.get('flow') === 'light' ? 'light' : 'dark';
+  if (hash.get('key') || hash.get('relay')) history.replaceState(null, '', location.pathname);   // keep the key out of view
+
+  // ---- State -----------------------------------------------------------------
+  let me = null, source = '', fetchedAt = 0, fetchedFrom = null, raw = [], items = [];
+  let ri = RADII.indexOf(+load('traffic.r')); if (ri < 0) ri = 1;   // default 10 mi
+  let sel = 0, view = 'list', z = +(load('traffic.z') || 13), mapCenter = null, err = '';
+
+  // ---- Geo helpers -----------------------------------------------------------
+  const R_MI = 3958.8, rad = d => d * Math.PI / 180;
+  function dist(a, b) {
+    const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R_MI * Math.asin(Math.sqrt(h));
+  }
+  function bearing(a, b) {
+    const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+    const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+    return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360 / 45) % 8];
+  }
+  function bbox(c, mi) {
+    const dLat = mi / 69.0, dLon = mi / (69.17 * Math.cos(rad(c.lat)));
+    return [c.lon - dLon, c.lat - dLat, c.lon + dLon, c.lat + dLat].map(v => v.toFixed(4)).join(',');
+  }
+  const fmtMi = d => d < 0.1 ? 'here' : d < 10 ? d.toFixed(1) + ' mi' : Math.round(d) + ' mi';
+
+  // ---- Incident model ----------------------------------------------------------
+  // TomTom iconCategory → short tag, label, color. "works" ones sort after live problems.
+  const CATS = {
+    0: ['INCIDENT', '#ccc'], 1: ['CRASH', '#f55'], 2: ['FOG', '#9cf'], 3: ['HAZARD', '#fc5'],
+    4: ['RAIN', '#9cf'], 5: ['ICE', '#9cf'], 6: ['JAM', '#fa3'], 7: ['LANE CLOSED', '#dd8', 'works'],
+    8: ['CLOSED', '#f6f'], 9: ['ROADWORK', '#dd8', 'works'], 10: ['WIND', '#9cf'], 11: ['FLOOD', '#9cf'],
+    14: ['STALLED', '#fc5'],
+  };
+  const cat = c => CATS[c] || CATS[0];
+  // magnitudeOfDelay: 0 unknown, 1 minor, 2 moderate, 3 major, 4 undefined (closures)
+  const MAGC = ['#9aa', '#ee5', '#fa3', '#f44', '#f6f'];
+
+  function norm(f) {
+    const p = f.properties || {}, g = f.geometry || {};
+    const pts = (g.type === 'Point' ? [g.coordinates] : g.type === 'LineString' ? g.coordinates : [])
+      .map(([lon, lat]) => ({ lat, lon }));
+    const desc = [...new Set((p.events || []).map(e => e.description).filter(Boolean))].join(', ');
+    return { id: p.id, cat: p.iconCategory ?? 0, mag: p.magnitudeOfDelay ?? 0, desc, from: p.from || '',
+      to: p.to || '', road: (p.roadNumbers || []).join(' / '), delay: p.delay || 0, len: p.length || 0,
+      start: p.startTime, end: p.endTime, pts };
+  }
+  function rank() {
+    const keepId = items[sel]?.id;
+    const r = RADII[ri];
+    for (const it of raw) {
+      let best = it.pts[0] || me, bd = Infinity;
+      for (const q of it.pts) { const d = dist(me, q); if (d < bd) { bd = d; best = q; } }
+      it.near = best; it.d = bd;
+    }
+    const live = raw.filter(i => i.d <= r && !cat(i.cat)[2]).sort((a, b) => a.d - b.d);
+    const works = raw.filter(i => i.d <= r && cat(i.cat)[2]).sort((a, b) => a.d - b.d);
+    live.forEach(i => i.grp = 'live'); works.forEach(i => i.grp = 'works');
+    items = [...live, ...works];
+    const k = items.findIndex(i => i.id === keepId);
+    sel = k >= 0 ? k : Math.min(sel, Math.max(0, items.length - 1));
+  }
+
+  // ---- Fetch ------------------------------------------------------------------
+  let busy = false;
+  async function refresh(force) {
+    if (busy || !me) return;
+    if (!relay && !key && !demo) { render(); return; }
+    busy = true;
+    try {
+      let feats;
+      if (demo) feats = demoData();
+      else {
+        const url = relay
+          ? `${relay}/incidents?lat=${me.lat.toFixed(3)}&lon=${me.lon.toFixed(3)}`
+          : `${TT}/incidentDetails?apiVersion=1&key=${encodeURIComponent(key)}&bbox=${bbox(me, FETCH_MI)}`
+            + `&fields=${encodeURIComponent(FIELDS)}&timeValidityFilter=present`;
+        const res = await fetch(url, { cache: force ? 'no-store' : 'default' });
+        if (!res.ok) {
+          const t = (await res.text()).slice(0, 160);
+          throw new Error(res.status === 403 || res.status === 401 ? `key refused (${res.status})`
+            : res.status === 429 ? 'TomTom quota or rate limit hit' : `HTTP ${res.status} ${t}`);
+        }
+        feats = (await res.json()).incidents || [];
+      }
+      raw = feats.map(norm);
+      fetchedAt = Date.now(); fetchedFrom = { ...me }; err = '';
+      rank();
+    } catch (e) {
+      err = e.message === 'Failed to fetch' ? 'network or CORS error' : e.message;
+    } finally { busy = false; render(); }
+  }
+
+  // ---- Render: list --------------------------------------------------------------
+  const el = (tag, cls, text, style) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    if (style) Object.assign(e.style, style);
+    return e;
+  };
+  function ago(iso) {
+    if (!iso) return '';
+    const m = (Date.now() - Date.parse(iso)) / 60000;
+    if (!isFinite(m)) return '';
+    if (m < 0) return 'starts ' + new Date(iso).toLocaleString([], { month: 'short', day: 'numeric' });
+    if (m < 60) return `${Math.max(1, Math.round(m))} min`;
+    if (m < 48 * 60) return `${Math.round(m / 60)} h`;
+    return 'since ' + new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+  function rowBits(it) {
+    const [tag, color] = cat(it.cat);
+    const delay = it.delay >= 60 ? `+${Math.round(it.delay / 60)} min` : it.cat === 8 ? 'closed' : '';
+    const road = it.road || it.from || 'Local road';
+    const l2 = it.from && it.to && it.from !== it.to ? `${it.from} → ${it.to}` : it.desc || it.from || '';
+    const l3 = [`${fmtMi(it.d)} ${it.d >= 0.1 ? bearing(me, it.near) : ''}`.trim(),
+      it.len >= 160 ? `${(it.len / 1609).toFixed(1)} mi long` : '', ago(it.start),
+      l2 === it.desc ? '' : it.desc].filter(Boolean).join(' · ');
+    return { tag, color, delay, road, l2, l3, magc: MAGC[it.mag] || MAGC[0] };
+  }
+  function row(it, i) {
+    const b = rowBits(it), d = el('div', 'it' + (i === sel ? ' sel' : ''));
+    const l1 = el('div', 'l1');
+    l1.append(el('span', 'tag', b.tag, { color: b.color, borderColor: b.color }), el('span', 'road', b.road),
+      el('span', 'delay', b.delay, { color: b.magc }));
+    d.append(l1);
+    if (b.l2) d.append(el('div', 'l2', b.l2));
+    d.append(el('div', 'l3', b.l3));
+    return d;
+  }
+  function render() {
+    $('#radius').textContent = `${RADII[ri]} mi`;
+    showWhere();
+    const list = $('#list'), empty = $('#empty');
+    if (!relay && !key && !demo) {
+      list.replaceChildren(); $('#summary').textContent = '';
+      empty.style.display = 'block';
+      empty.innerHTML = 'Needs a TomTom key.<small>Open this page once with <b>#key=YOUR_KEY</b> or '
+        + '<b>#relay=WORKER_URL</b> on the end of its address. Try <b>#demo=1</b> to see it with fake data.</small>';
+      $('#updated').textContent = ''; $('#pos').textContent = '';
+      return;
+    }
+    const counts = {};
+    items.forEach(i => { const t = cat(i.cat)[0]; counts[t] = (counts[t] || 0) + 1; });
+    $('#summary').textContent = items.length
+      ? Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${n} ${t.toLowerCase()}`).join(' · ')
+      : '';
+    const kids = [];
+    let lastGrp = null;
+    items.forEach((it, i) => {
+      if (it.grp !== lastGrp) { kids.push(el('div', 'grp', it.grp === 'live' ? 'Now' : 'Roadwork & lane closures')); lastGrp = it.grp; }
+      kids.push(row(it, i));
+    });
+    list.replaceChildren(...kids);
+    if (sel === 0) list.scrollTop = 0;   // show the "Now" header too
+    else list.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
+    empty.style.display = items.length ? 'none' : 'block';
+    if (!items.length) empty.innerHTML = fetchedAt
+      ? `No incidents within ${RADII[ri]} mi.<small>Swipe right for a wider radius. Coverage is TomTom's, so small local crashes may be missing.</small>`
+      : err ? '' : 'Loading…';
+    if (err) { empty.style.display = 'block'; if (!items.length) empty.innerHTML = `Couldn't load traffic.<small>${err.replace(/</g, '&lt;')}</small>`; }
+    $('#pos').textContent = items.length ? `${sel + 1} / ${items.length}` : '';
+    drawUpdated();
+    if (view === 'map') buildMap();
+  }
+  function drawUpdated() {
+    if (!fetchedAt) { $('#updated').textContent = err ? `Error: ${err}` : ''; return; }
+    const m = Math.round((Date.now() - fetchedAt) / 60000);
+    $('#updated').textContent = (demo ? 'DEMO data · ' : '') + `Updated ${m < 1 ? 'just now' : m + ' min ago'}` + (err ? ` · ${err}` : '');
+  }
+  function showWhere() {
+    $('#where').textContent = me ? `${me.lat.toFixed(2)}, ${me.lon.toFixed(2)} · ${source}` : 'Locating…';
+  }
+
+  // ---- Render: map -------------------------------------------------------------------
+  function px(lat, lon, zz = z) {
+    const W = TILE * 2 ** zz, s = Math.sin(rad(lat));
+    return { x: (lon + 180) / 360 * W, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * W };
+  }
+  const fill = (tpl, o) => tpl.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+  function img(src, t) {
+    const i = new Image();
+    i.decoding = 'async'; i.width = i.height = TILE;
+    i.style.left = Math.round(t.left) + 'px'; i.style.top = Math.round(t.top) + 'px';
+    i.onerror = () => { i.style.visibility = 'hidden'; };
+    i.src = src;
+    return i;
+  }
+  function buildMap() {
+    const c0 = mapCenter || me, c = px(c0.lat, c0.lon), w = innerWidth, h = innerHeight, n = 2 ** z;
+    const ox = c.x - w / 2, oy = c.y - h / 2, ts = [];
+    for (let ty = Math.floor(oy / TILE); ty <= Math.floor((oy + h) / TILE); ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (let tx = Math.floor(ox / TILE); tx <= Math.floor((ox + w) / TILE); tx++)
+        ts.push({ x: ((tx % n) + n) % n, y: ty, left: tx * TILE - ox, top: ty * TILE - oy });
+    }
+    const v = Math.floor(Date.now() / 120_000);   // new flow tiles every 2 min
+    $('#base').className = 'layer osm';
+    $('#base').replaceChildren(...ts.map(t => img(fill(OSM, { z, x: t.x, y: t.y }), t)));
+    $('#flow').replaceChildren(...(demo ? [] : ts.map(t => img(relay
+      ? `${relay}/flow/${z}/${t.x}/${t.y}.png?style=${flowStyle}&v=${v}`
+      : `${TT}/tile/flow/${z}/${t.x}/${t.y}.png?apiVersion=1&style=${flowStyle}&key=${encodeURIComponent(key)}&v=${v}`, t))));
+    const toScreen = q => { const p = px(q.lat, q.lon); return { x: p.x - ox, y: p.y - oy }; };
+    // Incident lines, then numbered markers at the point nearest to you.
+    const svg = $('#lines'), NS = 'http://www.w3.org/2000/svg';
+    svg.replaceChildren();
+    items.forEach((it, i) => {
+      if (it.pts.length < 2) return;
+      const pl = document.createElementNS(NS, 'polyline');
+      pl.setAttribute('points', it.pts.map(q => { const s = toScreen(q); return `${s.x.toFixed(1)},${s.y.toFixed(1)}`; }).join(' '));
+      pl.setAttribute('fill', 'none');
+      pl.setAttribute('stroke', cat(it.cat)[1]);
+      pl.setAttribute('stroke-width', i === sel ? 9 : 5);
+      pl.setAttribute('stroke-linecap', 'round');
+      pl.setAttribute('stroke-dasharray', cat(it.cat)[2] ? '10 8' : '');
+      pl.setAttribute('opacity', i === sel ? 1 : .7);
+      svg.append(pl);
+    });
+    $('#marks').replaceChildren(...items.map((it, i) => {
+      const s = toScreen(it.near), col = cat(it.cat)[1];
+      if (s.x < -40 || s.y < -40 || s.x > w + 40 || s.y > h + 40) return null;
+      return el('div', 'mk' + (i === sel ? ' sel' : ''), String(i + 1), { left: s.x + 'px', top: s.y + 'px', borderColor: col, color: col });
+    }).filter(Boolean));
+    // keep the selected marker on top
+    const selMk = $('#marks .sel'); if (selMk) $('#marks').append(selMk);
+    const m = toScreen(me);
+    Object.assign($('#me').style, { left: m.x + 'px', top: m.y + 'px' });
+    // Top card: the selected incident.
+    const top = $('#mtop');
+    if (items[sel] && mapCenter) {
+      const b = rowBits(items[sel]), l1 = el('div', 'l1');
+      l1.append(el('span', 'tag', b.tag, { color: b.color, borderColor: b.color }), el('span', 'road', `${sel + 1}. ${b.road}`),
+        el('span', 'delay', b.delay, { color: b.magc }));
+      top.replaceChildren(l1, ...(b.l2 ? [el('div', 'l2', b.l2)] : []), el('div', 'l3', b.l3));
+      top.style.display = '';
+    } else {
+      top.replaceChildren(el('div', 'l2', `You · ${items.length} incidents within ${RADII[ri]} mi`));
+      top.style.display = '';
+    }
+    $('#flowKey').style.visibility = demo ? 'hidden' : '';
+    const mPerPx = 40075016.7 * Math.cos(rad(c0.lat)) / (TILE * 2 ** z), miles = 110 * mPerPx / 1609.34;
+    const nice = [0.1, 0.25, 0.5, 1, 2, 5, 10, 20].reduce((a, b) => b <= miles ? b : a, 0.1);
+    $('#scaleTxt').textContent = `${nice} mi`;
+    $('#scaleBar').style.width = Math.round(nice * 1609.34 / mPerPx) + 'px';
+  }
+  // Zoom so the whole incident line (or a sensible area around you) fits.
+  function fitZoom(it) {
+    if (!it || it.pts.length < 2) return it ? 14 : 12;
+    let a = Infinity, b = -Infinity, c = Infinity, d = -Infinity;
+    for (const q of [...it.pts, me]) { const p = px(q.lat, q.lon, 0); a = Math.min(a, p.x); b = Math.max(b, p.x); c = Math.min(c, p.y); d = Math.max(d, p.y); }
+    const span = Math.max(b - a, d - c, 1e-9), zz = Math.floor(Math.log2((Math.min(innerWidth, innerHeight) - 160) / span));
+    return Math.max(ZMIN, Math.min(15, zz));
+  }
+
+  // ---- Views & actions ---------------------------------------------------------------
+  function setView(v) {
+    view = v;
+    $('#listv').classList.toggle('on', v === 'list');
+    $('#mapv').classList.toggle('on', v === 'map');
+    $('#attr').style.display = v === 'map' ? '' : 'none';
+    if (v === 'map') buildMap(); else render();
+  }
+  function openMap() {
+    const it = items[sel];
+    if (it) { mapCenter = midpoint(it); z = fitZoom(it); } else { mapCenter = null; z = 12; }
+    setView('map');
+  }
+  // Center between you and the incident when it's close, else on the incident itself.
+  function midpoint(it) {
+    const p = it.near;
+    return it.d < 3 ? { lat: (p.lat + me.lat) / 2, lon: (p.lon + me.lon) / 2 } : p;
+  }
+  function move(d) {
+    if (!items.length) { flash('Nothing to select'); return; }
+    sel = Math.max(0, Math.min(items.length - 1, sel + d));
+    if (view === 'map') { const it = items[sel]; mapCenter = midpoint(it); z = fitZoom(it); buildMap(); }
+    else render();
+  }
+  function zoom(d) {
+    const nz = Math.max(ZMIN, Math.min(ZMAX, z + d));
+    if (nz === z) { flash(d > 0 ? 'Max zoom' : 'Min zoom'); return; }
+    z = nz; store('traffic.z', z); buildMap();
+  }
+  function radius(d) {
+    const n = Math.max(0, Math.min(RADII.length - 1, ri + d));
+    if (n === ri) { flash(d > 0 ? `${RADII[ri]} mi is the widest` : `${RADII[ri]} mi is the smallest`); return; }
+    ri = n; store('traffic.r', RADII[ri]); sel = 0; rank(); render(); flash(`Within ${RADII[ri]} mi`);
+  }
+  let flashT;
+  function flash(msg, ms = 1500) {
+    $('#status').textContent = msg;
+    clearTimeout(flashT); flashT = setTimeout(() => $('#status').textContent = '', ms);
+  }
+
+  // ---- Location (same pattern as /radar/) -----------------------------------------------
+  // Glasses web apps get location from the paired phone. Per Meta's docs getCurrentPosition
+  // honors only `timeout`, and watchPosition only `enableHighAccuracy`.
+  const hLat = parseFloat(hash.get('lat')), hLon = parseFloat(hash.get('lon'));
+  const pinned = isFinite(hLat) && isFinite(hLon);
+  let gotFix = false, retryT = null, watchId = null, baseLabel = '';
+  function setMe(lat, lon, why) {
+    me = { lat, lon }; source = why;
+    if (raw.length) rank();
+    // Refetch when we've moved a few miles from where we last fetched; otherwise just re-rank.
+    if (!fetchedFrom || dist(fetchedFrom, me) > 3) refresh(); else render();
+  }
+  function onPos(p) {
+    const { latitude: lat, longitude: lon, accuracy } = p.coords;
+    gotFix = true; clearTimeout(retryT);
+    store('traffic.last', JSON.stringify({ lat, lon }));
+    const acc = accuracy == null ? '' : ` ±${accuracy < 1000 ? Math.round(accuracy * 3.28084) + ' ft' : (accuracy / 1609).toFixed(1) + ' mi'}`;
+    setMe(lat, lon, 'GPS' + acc);
+  }
+  function onErr(e) {
+    if (gotFix) return;
+    const why = { 1: 'location blocked', 2: 'no position from phone', 3: 'location timed out' }[e && e.code] || 'location unavailable';
+    source = `${baseLabel} · ${why}`; showWhere();
+    clearTimeout(retryT); retryT = setTimeout(locate, 60_000);
+  }
+  function locate() {
+    if (pinned || demo) return;
+    if (!('geolocation' in navigator)) { source = `${baseLabel} · no location API`; showWhere(); return; }
+    navigator.geolocation.getCurrentPosition(onPos, onErr, { timeout: 30_000 });
+    if (watchId === null) watchId = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true });
+  }
+
+  // ---- Demo data (fake, around Flint) ------------------------------------------------------
+  function demoData() {
+    const now = Date.now(), iso = m => new Date(now - m * 60000).toISOString();
+    const L = (pts) => ({ type: 'LineString', coordinates: pts });
+    const P = (lon, lat) => ({ type: 'Point', coordinates: [lon, lat] });
+    const f = (id, g, p) => ({ type: 'Feature', geometry: g, properties: { id, ...p } });
+    return [
+      f('d1', L([[-83.7023, 42.9790], [-83.7019, 42.9905], [-83.7012, 43.0010]]), { iconCategory: 1, magnitudeOfDelay: 3,
+        events: [{ description: 'Crash, two right lanes blocked' }], from: 'Bristol Rd (Exit 117)', to: 'Hill Rd (Exit 116)',
+        roadNumbers: ['I-75'], delay: 720, length: 2400, startTime: iso(18) }),
+      f('d2', L([[-83.6440, 43.0300], [-83.6600, 43.0270], [-83.6800, 43.0215]]), { iconCategory: 6, magnitudeOfDelay: 2,
+        events: [{ description: 'Slow traffic' }], from: 'Center Rd', to: 'I-475', roadNumbers: ['I-69'], delay: 300,
+        length: 3300, startTime: iso(25) }),
+      f('d3', P(-83.6875, 43.0190), { iconCategory: 14, magnitudeOfDelay: 1, events: [{ description: 'Stalled vehicle on shoulder' }],
+        from: 'Court St', to: 'Court St', roadNumbers: ['I-475'], delay: 60, length: 0, startTime: iso(6) }),
+      f('d4', L([[-83.6950, 43.0600], [-83.6950, 43.0700]]), { iconCategory: 8, magnitudeOfDelay: 4,
+        events: [{ description: 'Closed, bridge work' }], from: 'Pierson Rd', to: 'Carpenter Rd', roadNumbers: ['M-54'],
+        delay: 0, length: 1100, startTime: iso(60 * 24 * 9) }),
+      f('d5', L([[-83.7800, 42.9300], [-83.7790, 42.9500]]), { iconCategory: 9, magnitudeOfDelay: 1,
+        events: [{ description: 'Roadworks, right lane closed' }], from: 'Maple Rd', to: 'Bristol Rd', roadNumbers: ['US-23'],
+        delay: 120, length: 2200, startTime: iso(60 * 24 * 30) }),
+      f('d6', L([[-83.6200, 43.0000], [-83.6100, 43.0005]]), { iconCategory: 7, magnitudeOfDelay: 0,
+        events: [{ description: 'Lane closed' }], from: 'Dort Hwy', to: 'Franklin Ave', roadNumbers: ['Court St'],
+        delay: 0, length: 800, startTime: iso(60 * 5) }),
+      f('d7', L([[-83.5000, 43.2000], [-83.4900, 43.2150]]), { iconCategory: 6, magnitudeOfDelay: 1,
+        events: [{ description: 'Queuing traffic' }], from: 'Birch Run (Exit 136)', to: 'Exit 144', roadNumbers: ['I-75'],
+        delay: 240, length: 2000, startTime: iso(12) }),
+    ];
+  }
+
+  // ---- Input ------------------------------------------------------------------------------
+  // Neural Band gestures arrive as arrow keys / Enter, wheel, or pointer swipes depending on
+  // gesture and runtime, so accept all three (same as /radar/).
+  const help = on => $('#help').classList.toggle('on', on ?? !$('#help').classList.contains('on'));
+  const act = {
+    up() { view === 'map' ? zoom(1) : move(-1); },
+    down() { view === 'map' ? zoom(-1) : move(1); },
+    left() { view === 'map' ? move(-1) : radius(-1); },
+    right() { view === 'map' ? move(1) : radius(1); },
+    select() { view === 'map' ? setView('list') : openMap(); },
+  };
+  addEventListener('keydown', e => {
+    const k = e.key;
+    if ($('#help').classList.contains('on') && k !== 'h') { help(false); e.preventDefault(); return; }
+    if (k === 'ArrowUp') act.up();
+    else if (k === 'ArrowDown') act.down();
+    else if (k === 'ArrowLeft') act.left();
+    else if (k === 'ArrowRight') act.right();
+    else if (k === 'Enter' || k === ' ') act.select();
+    else if (k === 'Escape' || k === 'Backspace') { if (view === 'map') setView('list'); else return; }
+    else if (k === 'm') { mapCenter = null; z = 12; setView('map'); }
+    else if (k === 'h' || k === '?') help();
+    else if (k === 'g') { flash('Asking for location…'); locate(); }
+    else if (k === 'r') { flash('Refreshing'); refresh(true); }
+    else return;
+    e.preventDefault();
+  });
+  let wheelLock = 0;
+  addEventListener('wheel', e => {
+    e.preventDefault();
+    const now = Date.now(); if (now < wheelLock) return;
+    if (Math.abs(e.deltaY) >= Math.abs(e.deltaX) && Math.abs(e.deltaY) > 2) (e.deltaY < 0 ? act.up : act.down)();
+    else if (Math.abs(e.deltaX) > 2) (e.deltaX > 0 ? act.right : act.left)();
+    wheelLock = now + 300;
+  }, { passive: false });
+  let t0 = null, pressT = null;
+  addEventListener('pointerdown', e => {
+    t0 = { x: e.clientX, y: e.clientY };
+    pressT = setTimeout(() => { help(); t0 = null; }, 700);
+  });
+  addEventListener('pointerup', e => {
+    clearTimeout(pressT);
+    if (!t0) return;
+    const dx = e.clientX - t0.x, dy = e.clientY - t0.y; t0 = null;
+    if ($('#help').classList.contains('on')) { help(false); return; }
+    // Swipe up = "up" (previous item / zoom in), matching /radar/.
+    if (Math.abs(dy) > 30 && Math.abs(dy) >= Math.abs(dx)) (dy < 0 ? act.up : act.down)();
+    else if (Math.abs(dx) > 30) (dx < 0 ? act.right : act.left)();
+    else act.select();
+  });
+  addEventListener('pointercancel', () => { clearTimeout(pressT); t0 = null; });
+  addEventListener('contextmenu', e => e.preventDefault());
+  addEventListener('resize', () => view === 'map' && buildMap());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && Date.now() - fetchedAt > REFRESH_MS) refresh();
+  });
+  setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
+  setInterval(() => { if (!document.hidden) drawUpdated(); }, 30_000);
+
+  // ---- Go -----------------------------------------------------------------------------------
+  // Start from a pinned spot, demo, or the last fix (this page's or /radar/'s), then ask GPS.
+  if (pinned) setMe(hLat, hLon, 'Pinned');
+  else if (demo) setMe(FALLBACK.lat, FALLBACK.lon, 'Demo: Flint');
+  else {
+    const last = JSON.parse(load('traffic.last') || load('radar.last') || 'null');
+    baseLabel = last ? 'Last fix' : 'Flint (default)';
+    setMe(...(last ? [last.lat, last.lon] : [FALLBACK.lat, FALLBACK.lon]), baseLabel);
+  }
+  locate();
+  if (!load('traffic.helped')) { help(true); store('traffic.helped', '1'); }
+})();
+</script>
+</body>
+</html>
