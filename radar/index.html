@@ -69,7 +69,9 @@
   <b>Swipe up / down</b>: zoom in / out<br>
   <b>Swipe left / right</b>: step back / forward in time<br>
   <b>Pinch (tap)</b>: play / pause<br>
-  <b>Long press or H</b>: this help<br><br>
+  <b>Long press or H</b>: this help<br>
+  <span style="color:var(--dim);font-size:16px">No location? Allow it in this app's menu &gt; Permissions,
+  and set iPhone Settings &gt; Meta AI &gt; Location to Always with Precise on.</span><br><br>
   <span style="color:var(--dim);font-size:16px">NEXRAD reflectivity, last 55 min in 5 min steps.
   Info only, not for safety decisions.</span>
 </div>
@@ -118,17 +120,34 @@
   else {
     const last = JSON.parse(load('radar.last') || 'null');
     setCenter(...(last ? [last.lat, last.lon, 'Last fix'] : [FALLBACK.lat, FALLBACK.lon, FALLBACK.name]));
-    if ('geolocation' in navigator) {
-      navigator.geolocation.watchPosition(p => {
-        const { latitude: lat, longitude: lon, accuracy } = p.coords;
-        store('radar.last', JSON.stringify({ lat, lon }));
-        // Only rebuild the tiles when we've moved enough to notice (~1/8 of the view).
-        const moved = !center || Math.abs(px(lat, lon).x - px(center.lat, center.lon).x) > innerWidth / 8
-                               || Math.abs(px(lat, lon).y - px(center.lat, center.lon).y) > innerHeight / 8;
-        setCenter(lat, lon, `GPS ±${accuracy < 1000 ? Math.round(accuracy * 3.28084) + ' ft' : (accuracy / 1609).toFixed(1) + ' mi'}`, !moved);
-      }, () => { source += ' · no GPS'; showWhere(); },
-      { enableHighAccuracy: false, maximumAge: 120_000, timeout: 20_000 });
-    } else { source += ' · no GPS'; }
+  }
+
+  // Glasses web apps get location from the paired phone through navigator.geolocation.
+  // One-shot first (fast), then a watch. Per Meta's docs, getCurrentPosition only honors
+  // `timeout`, and watchPosition only honors `enableHighAccuracy`.
+  let gotFix = false, baseLabel = source, retryT = null;
+  function onPos(p) {
+    const { latitude: lat, longitude: lon, accuracy } = p.coords;
+    gotFix = true; clearTimeout(retryT);
+    store('radar.last', JSON.stringify({ lat, lon }));
+    // Only rebuild the tiles when we've moved enough to notice (~1/8 of the view).
+    const moved = Math.abs(px(lat, lon).x - px(center.lat, center.lon).x) > innerWidth / 8
+               || Math.abs(px(lat, lon).y - px(center.lat, center.lon).y) > innerHeight / 8;
+    const acc = accuracy == null ? '' : ` ±${accuracy < 1000 ? Math.round(accuracy * 3.28084) + ' ft' : (accuracy / 1609).toFixed(1) + ' mi'}`;
+    setCenter(lat, lon, 'GPS' + acc, !moved);
+  }
+  function onErr(e) {
+    if (gotFix) return;   // keep showing the last good fix
+    const why = { 1: 'location blocked', 2: 'no position from phone', 3: 'location timed out' }[e && e.code] || 'location unavailable';
+    source = `${baseLabel} · ${why}`; showWhere();
+    clearTimeout(retryT); retryT = setTimeout(locate, 60_000);   // keep trying quietly
+  }
+  let watchId = null;
+  function locate() {
+    if (fixed || demo) return;
+    if (!('geolocation' in navigator)) { source = `${baseLabel} · no location API`; showWhere(); return; }
+    navigator.geolocation.getCurrentPosition(onPos, onErr, { timeout: 30_000 });
+    if (watchId === null) watchId = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true });
   }
 
   function setCenter(lat, lon, why, labelOnly) {
@@ -310,6 +329,7 @@
     else if (k === 'ArrowRight') step(1);
     else if (k === 'Enter' || k === ' ') setPlaying(!playing);
     else if (k === 'h' || k === '?') help();
+    else if (k === 'g') { flash('Asking for location…'); locate(); }
     else if (k === 'r') { buildRadar(undefined, true); flash('Refreshing radar'); }
     else return;
     e.preventDefault();
@@ -348,6 +368,7 @@
 
   // ---- Go ---------------------------------------------------------------------------
   build();
+  locate();
   show(frame);
   setPlaying(true);
   if (!load('radar.helped')) { help(true); store('radar.helped', '1'); }
