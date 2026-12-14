@@ -1,0 +1,5 @@
+relay/.env
+relay/.token
+relay/points.json
+node_modules/
+.DS_Store

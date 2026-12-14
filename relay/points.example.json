@@ -1,0 +1,11 @@
+{
+  "site": "Niagara-Central",
+  "points": [
+    { "id": "oat",  "name": "Outside Air",      "ord": "Drivers/BacnetNetwork/WeatherStation/points/OAT", "unit": "°F",  "lo": -10, "hi": 105, "mock": 41 },
+    { "id": "sat",  "name": "AHU-1 Supply Air", "ord": "Drivers/BacnetNetwork/AHU_1/points/SAT",          "unit": "°F",  "lo": 50,  "hi": 60,  "mock": 55 },
+    { "id": "z3",   "name": "Zone 3 Temp",      "ord": "Drivers/BacnetNetwork/VAV_3/points/ZoneTemp",     "unit": "°F",  "lo": 68,  "hi": 76,  "mock": 72 },
+    { "id": "co2",  "name": "Zone 3 CO₂",       "ord": "Drivers/BacnetNetwork/VAV_3/points/CO2",          "unit": "ppm", "lo": 0,   "hi": 1000, "mock": 600 },
+    { "id": "chws", "name": "CHW Supply",       "ord": "Drivers/BacnetNetwork/Chiller_1/points/CHWST",    "unit": "°F",  "lo": 40,  "hi": 48,  "mock": 44 },
+    { "id": "kw",   "name": "Building Demand",  "ord": "Drivers/BacnetNetwork/MainMeter/points/kW",       "unit": "kW",  "lo": 0,   "hi": 450, "mock": 310 }
+  ]
+}
