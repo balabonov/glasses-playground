@@ -95,10 +95,11 @@
 </div>
 <div id="status"></div>
 <div id="help">
-  <b>List</b>: swipe up / down to pick an incident, swipe left / right to change the radius,
-  pinch (tap) to see it on the map.<br>
-  <b>Map</b>: swipe up / down to zoom, left / right for the previous / next incident,
-  pinch to go back to the list.<br>
+  <b>Pinch (tap)</b>: switch between map and list.<br>
+  <b>Map</b>: swipe up / down to zoom, left / right to step through incidents (past the
+  last one goes back to the overview around you).<br>
+  <b>List</b>: swipe up / down to pick an incident, left / right to change the radius;
+  pinch shows the picked one on the map.<br>
   <b>Long press</b>: this help.
   <small>Roadworks and lane closures are listed after live problems (crashes, jams, closures).
   The list refreshes every 3 minutes while open.</small>
@@ -141,7 +142,7 @@
   // ---- State -----------------------------------------------------------------
   let me = null, source = '', fetchedAt = 0, fetchedFrom = null, raw = [], items = [];
   let ri = RADII.indexOf(+load('traffic.r')); if (ri < 0) ri = 1;   // default 10 mi
-  let sel = 0, view = 'list', z = +(load('traffic.z') || 13), mapCenter = null, err = '';
+  let sel = 0, view = load('traffic.view') === 'list' ? 'list' : 'map', z = 12, mapCenter = null, err = '';
 
   // ---- Geo helpers -----------------------------------------------------------
   const R_MI = 3958.8, rad = d => d * Math.PI / 180;
@@ -199,18 +200,23 @@
   }
 
   // ---- Fetch ------------------------------------------------------------------
-  let busy = false;
+  // Bug fix: a GPS fix that lands while the first fetch (around the fallback spot) is in
+  // flight used to be recorded as the fetch location, so the list stayed on the wrong area.
+  // Now the fetch remembers where it asked, and a request made while busy runs afterwards.
+  let busy = false, again = false;
   async function refresh(force) {
-    if (busy || !me) return;
+    if (!me) return;
+    if (busy) { again = true; return; }
     if (!relay && !key && !demo) { render(); return; }
-    busy = true;
+    busy = true; again = false;
+    const at = { ...me };
     try {
       let feats;
       if (demo) feats = demoData();
       else {
         const url = relay
-          ? `${relay}/incidents?lat=${me.lat.toFixed(3)}&lon=${me.lon.toFixed(3)}`
-          : `${TT}/incidentDetails?apiVersion=1&key=${encodeURIComponent(key)}&bbox=${bbox(me, FETCH_MI)}`
+          ? `${relay}/incidents?lat=${at.lat.toFixed(3)}&lon=${at.lon.toFixed(3)}`
+          : `${TT}/incidentDetails?apiVersion=1&key=${encodeURIComponent(key)}&bbox=${bbox(at, FETCH_MI)}`
             + `&fields=${encodeURIComponent(FIELDS)}&timeValidityFilter=present`;
         const res = await fetch(url, { cache: force ? 'no-store' : 'default' });
         if (!res.ok) {
@@ -221,11 +227,15 @@
         feats = (await res.json()).incidents || [];
       }
       raw = feats.map(norm);
-      fetchedAt = Date.now(); fetchedFrom = { ...me }; err = '';
+      fetchedAt = Date.now(); fetchedFrom = at; err = '';
       rank();
     } catch (e) {
       err = e.message === 'Failed to fetch' ? 'network or CORS error' : e.message;
-    } finally { busy = false; render(); }
+    } finally {
+      busy = false; render();
+      // Rerun once if we moved while fetching (only after a success, so errors can't loop).
+      if (fetchedFrom === at && (again || dist(at, me) > 3)) refresh();
+    }
   }
 
   // ---- Render: list --------------------------------------------------------------
@@ -277,11 +287,9 @@
       $('#updated').textContent = ''; $('#pos').textContent = '';
       return;
     }
-    const counts = {};
-    items.forEach(i => { const t = cat(i.cat)[0]; counts[t] = (counts[t] || 0) + 1; });
-    $('#summary').textContent = items.length
-      ? Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${n} ${t.toLowerCase()}`).join(' · ')
-      : '';
+    const warn = locWarning();
+    $('#summary').style.color = warn ? 'var(--warn)' : '';
+    $('#summary').textContent = warn || summaryText();
     const kids = [];
     let lastGrp = null;
     items.forEach((it, i) => {
@@ -300,13 +308,26 @@
     drawUpdated();
     if (view === 'map') buildMap();
   }
+  function summaryText() {
+    const counts = {};
+    items.forEach(i => { const t = cat(i.cat)[0]; counts[t] = (counts[t] || 0) + 1; });
+    return Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${n} ${t.toLowerCase()}`).join(' · ');
+  }
   function drawUpdated() {
     if (!fetchedAt) { $('#updated').textContent = err ? `Error: ${err}` : ''; return; }
     const m = Math.round((Date.now() - fetchedAt) / 60000);
     $('#updated').textContent = (demo ? 'DEMO data · ' : '') + `Updated ${m < 1 ? 'just now' : m + ' min ago'}` + (err ? ` · ${err}` : '');
   }
+  const onGps = () => /^(GPS|Pinned|Demo)/.test(source);
   function showWhere() {
     $('#where').textContent = me ? `${me.lat.toFixed(2)}, ${me.lon.toFixed(2)} · ${source}` : 'Locating…';
+    $('#where').style.color = onGps() ? '' : 'var(--warn)';
+  }
+  // Say plainly when we're NOT centered on a live fix, and why.
+  function locWarning() {
+    if (onGps()) return '';
+    const why = source.split(' · ')[1] || 'waiting for GPS';
+    return `Not on GPS (${why}): showing ${source.split(' · ')[0] === 'Last fix' ? 'your last fix' : 'Flint'}. Allow Location in this app's menu > Permissions.`;
   }
 
   // ---- Render: map -------------------------------------------------------------------
@@ -341,22 +362,30 @@
     // Incident lines, then numbered markers at the point nearest to you.
     const svg = $('#lines'), NS = 'http://www.w3.org/2000/svg';
     svg.replaceChildren();
+    const focus = mapCenter ? sel : -1;
+    if (!mapCenter) {   // overview: ring at the list radius
+      const r = RADII[ri] * 1609.34 / (40075016.7 * Math.cos(rad(me.lat)) / (TILE * 2 ** z)), m0 = toScreen(me);
+      const ring = document.createElementNS(NS, 'circle');
+      Object.entries({ cx: m0.x, cy: m0.y, r, fill: 'none', stroke: '#5ff', 'stroke-width': 2, 'stroke-dasharray': '4 8', opacity: .6 })
+        .forEach(([k, v]) => ring.setAttribute(k, v));
+      svg.append(ring);
+    }
     items.forEach((it, i) => {
       if (it.pts.length < 2) return;
       const pl = document.createElementNS(NS, 'polyline');
       pl.setAttribute('points', it.pts.map(q => { const s = toScreen(q); return `${s.x.toFixed(1)},${s.y.toFixed(1)}`; }).join(' '));
       pl.setAttribute('fill', 'none');
       pl.setAttribute('stroke', cat(it.cat)[1]);
-      pl.setAttribute('stroke-width', i === sel ? 9 : 5);
+      pl.setAttribute('stroke-width', i === focus ? 9 : 5);
       pl.setAttribute('stroke-linecap', 'round');
       pl.setAttribute('stroke-dasharray', cat(it.cat)[2] ? '10 8' : '');
-      pl.setAttribute('opacity', i === sel ? 1 : .7);
+      pl.setAttribute('opacity', focus < 0 || i === focus ? .9 : .6);
       svg.append(pl);
     });
     $('#marks').replaceChildren(...items.map((it, i) => {
       const s = toScreen(it.near), col = cat(it.cat)[1];
       if (s.x < -40 || s.y < -40 || s.x > w + 40 || s.y > h + 40) return null;
-      return el('div', 'mk' + (i === sel ? ' sel' : ''), String(i + 1), { left: s.x + 'px', top: s.y + 'px', borderColor: col, color: col });
+      return el('div', 'mk' + (i === focus ? ' sel' : ''), String(i + 1), { left: s.x + 'px', top: s.y + 'px', borderColor: col, color: col });
     }).filter(Boolean));
     // keep the selected marker on top
     const selMk = $('#marks .sel'); if (selMk) $('#marks').append(selMk);
@@ -371,7 +400,10 @@
       top.replaceChildren(l1, ...(b.l2 ? [el('div', 'l2', b.l2)] : []), el('div', 'l3', b.l3));
       top.style.display = '';
     } else {
-      top.replaceChildren(el('div', 'l2', `You · ${items.length} incidents within ${RADII[ri]} mi`));
+      const warn = locWarning(), l1 = el('div', 'l1');
+      l1.append(el('span', 'road', 'Around you'), el('span', 'delay', `${items.length} within ${RADII[ri]} mi`, { color: 'var(--accent)', fontSize: '20px' }));
+      top.replaceChildren(l1, el('div', 'l3', warn || [source, summaryText() || (fetchedAt ? 'no incidents' : 'loading…')].join(' · '), warn ? { color: 'var(--warn)', whiteSpace: 'normal' } : null),
+        el('div', 'l3', items.length ? 'Swipe → to step through incidents · pinch for list' : 'Pinch for list'));
       top.style.display = '';
     }
     $('#flowKey').style.visibility = demo ? 'hidden' : '';
@@ -391,7 +423,7 @@
 
   // ---- Views & actions ---------------------------------------------------------------
   function setView(v) {
-    view = v;
+    view = v; store('traffic.view', v);
     $('#listv').classList.toggle('on', v === 'list');
     $('#mapv').classList.toggle('on', v === 'map');
     $('#attr').style.display = v === 'map' ? '' : 'none';
@@ -399,7 +431,13 @@
   }
   function openMap() {
     const it = items[sel];
-    if (it) { mapCenter = midpoint(it); z = fitZoom(it); } else { mapCenter = null; z = 12; }
+    if (it) { mapCenter = midpoint(it); z = fitZoom(it); setView('map'); } else overview();
+  }
+  // Map centered on you, zoomed so the list radius fills the screen.
+  function overview() {
+    mapCenter = null;
+    const mPerPx = RADII[ri] * 1609.34 / (Math.min(innerWidth, innerHeight) / 2 - 30);
+    z = Math.max(ZMIN, Math.min(ZMAX, Math.floor(Math.log2(40075016.7 * Math.cos(rad(me.lat)) / (TILE * mPerPx)))));
     setView('map');
   }
   // Center between you and the incident when it's close, else on the incident itself.
@@ -410,13 +448,20 @@
   function move(d) {
     if (!items.length) { flash('Nothing to select'); return; }
     sel = Math.max(0, Math.min(items.length - 1, sel + d));
-    if (view === 'map') { const it = items[sel]; mapCenter = midpoint(it); z = fitZoom(it); buildMap(); }
-    else render();
+    render();
+  }
+  // Map: overview → 1 → 2 → … → last → overview (and backwards).
+  function mapStep(d) {
+    if (!items.length) { flash('No incidents to step through'); return; }
+    if (!mapCenter) sel = d > 0 ? 0 : items.length - 1;
+    else if ((d < 0 && sel === 0) || (d > 0 && sel === items.length - 1)) { overview(); flash('Around you'); return; }
+    else sel += d;
+    const it = items[sel]; mapCenter = midpoint(it); z = fitZoom(it); buildMap();
   }
   function zoom(d) {
     const nz = Math.max(ZMIN, Math.min(ZMAX, z + d));
     if (nz === z) { flash(d > 0 ? 'Max zoom' : 'Min zoom'); return; }
-    z = nz; store('traffic.z', z); buildMap();
+    z = nz; buildMap();
   }
   function radius(d) {
     const n = Math.max(0, Math.min(RADII.length - 1, ri + d));
@@ -451,7 +496,7 @@
   function onErr(e) {
     if (gotFix) return;
     const why = { 1: 'location blocked', 2: 'no position from phone', 3: 'location timed out' }[e && e.code] || 'location unavailable';
-    source = `${baseLabel} · ${why}`; showWhere();
+    source = `${baseLabel} · ${why}`; render();
     clearTimeout(retryT); retryT = setTimeout(locate, 60_000);
   }
   function locate() {
@@ -498,8 +543,8 @@
   const act = {
     up() { view === 'map' ? zoom(1) : move(-1); },
     down() { view === 'map' ? zoom(-1) : move(1); },
-    left() { view === 'map' ? move(-1) : radius(-1); },
-    right() { view === 'map' ? move(1) : radius(1); },
+    left() { view === 'map' ? mapStep(-1) : radius(-1); },
+    right() { view === 'map' ? mapStep(1) : radius(1); },
     select() { view === 'map' ? setView('list') : openMap(); },
   };
   addEventListener('keydown', e => {
@@ -511,7 +556,7 @@
     else if (k === 'ArrowRight') act.right();
     else if (k === 'Enter' || k === ' ') act.select();
     else if (k === 'Escape' || k === 'Backspace') { if (view === 'map') setView('list'); else return; }
-    else if (k === 'm') { mapCenter = null; z = 12; setView('map'); }
+    else if (k === 'm') overview();
     else if (k === 'h' || k === '?') help();
     else if (k === 'g') { flash('Asking for location…'); locate(); }
     else if (k === 'r') { flash('Refreshing'); refresh(true); }
@@ -559,8 +604,9 @@
     baseLabel = last ? 'Last fix' : 'Flint (default)';
     setMe(...(last ? [last.lat, last.lon] : [FALLBACK.lat, FALLBACK.lon]), baseLabel);
   }
+  if (view === 'map') overview(); else setView('list');
   locate();
-  if (!load('traffic.helped')) { help(true); store('traffic.helped', '1'); }
+  if (!load('traffic.helped2')) { help(true); store('traffic.helped2', '1'); }
 })();
 </script>
 </body>
