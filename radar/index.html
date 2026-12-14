@@ -17,6 +17,8 @@
   .layer { position:absolute; inset:0; }
   .layer img { position:absolute; image-rendering:auto; pointer-events:none; }
   #base { opacity:.9; }
+  /* Keyless OSM tiles are bright; invert them to a dim night map so black stays see-through. */
+  #base.osm { filter:invert(1) hue-rotate(180deg) saturate(.35) brightness(.6) contrast(1.15); opacity:1; }
   .frame { opacity:0; }
   .frame.on { opacity:.85; }
   #labels { opacity:.95; }
@@ -71,7 +73,7 @@
   <span style="color:var(--dim);font-size:16px">NEXRAD reflectivity, last 55 min in 5 min steps.
   Info only, not for safety decisions.</span>
 </div>
-<div id="attr">Radar: Iowa Env. Mesonet / NWS · Map © OpenStreetMap, © CARTO</div>
+<div id="attr">Radar: Iowa Env. Mesonet / NWS · Map © OpenStreetMap contributors<span id="cartoAttr" hidden>, © CARTO</span></div>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------
@@ -81,8 +83,11 @@
   const RADAR = 'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/{layer}/{z}/{x}/{y}.png';
   const OFFSETS = [55, 50, 45, 40, 35, 30, 25, 20, 15, 10, 5, 0];
   const layerName = m => m ? `nexrad-n0q-m${String(m).padStart(2, '0')}m` : 'nexrad-n0q';
-  // CARTO dark basemap, split so place names can sit on top of the radar.
-  const CARTO = 'https://{s}.basemaps.cartocdn.com/{style}/{z}/{x}/{y}.png';
+  // Basemap. Default: keyless OpenStreetMap tiles, darkened in CSS. Optional: CARTO's dark
+  // map (nicer, labels above the radar), which since Sept 2026 needs a free non-commercial
+  // key: open once with #carto=KEY and it's remembered. #base=off hides the map entirely.
+  const OSM = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  const CARTO = 'https://{s}.basemaps.cartocdn.com/{style}/{z}/{x}/{y}.png?key={key}';
   const TILE = 384;              // 256 px tiles drawn at 1.5x so labels read on 600x600
   const ZMIN = 4, ZMAX = 10;
   const FRAME_MS = 450, HOLD_MS = 1800, REFRESH_MS = 5 * 60_000;
@@ -92,6 +97,11 @@
   const hash = new URLSearchParams(location.hash.slice(1));
   const store = (k, v) => { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
   const load = k => { try { return localStorage.getItem(k); } catch { return null; } };
+
+  if (hash.get('carto')) store('radar.carto', hash.get('carto'));
+  if (hash.has('reset')) store('radar.carto');
+  const cartoKey = load('radar.carto');
+  const baseMode = hash.get('base') === 'off' ? 'off' : cartoKey ? 'carto' : 'osm';
 
   let z = +(hash.get('z') || load('radar.z') || 7);
   z = Math.max(ZMIN, Math.min(ZMAX, z || 7));
@@ -149,23 +159,29 @@
     }
     return out;
   }
-  function img(src, t, onDone) {
+  function img(src, t, onDone, lazy) {
     const i = new Image();
     i.decoding = 'async';
     i.width = i.height = TILE;
     i.style.left = Math.round(t.left) + 'px'; i.style.top = Math.round(t.top) + 'px';
     if (onDone) { i.onload = onDone; i.onerror = () => { i.style.visibility = 'hidden'; onDone(); }; }
     else i.onerror = () => { i.style.visibility = 'hidden'; };
-    i.src = src;
+    if (lazy) i.dataset.src = src; else i.src = src;
     return i;
   }
   const fill = (tpl, o) => tpl.replace(/\{(\w+)\}/g, (_, k) => o[k]);
 
   function build() {
     const ts = tiles();
-    const sub = 'abcd';
-    for (const [id, style] of [['#base', 'dark_nolabels'], ['#labels', 'dark_only_labels']]) {
-      $(id).replaceChildren(...ts.map(t => img(fill(CARTO, { s: sub[(t.x + t.y) % 4], style, z, x: t.x, y: t.y }), t)));
+    const sub = 'abcd', key = encodeURIComponent(cartoKey || '');
+    $('#base').className = 'layer ' + baseMode;
+    $('#cartoAttr').hidden = baseMode !== 'carto';
+    if (baseMode === 'carto') {
+      for (const [id, style] of [['#base', 'dark_nolabels'], ['#labels', 'dark_only_labels']])
+        $(id).replaceChildren(...ts.map(t => img(fill(CARTO, { s: sub[(t.x + t.y) % 4], style, z, x: t.x, y: t.y, key }), t)));
+    } else {
+      $('#base').replaceChildren(...(baseMode === 'osm' ? ts.map(t => img(fill(OSM, { z, x: t.x, y: t.y }), t)) : []));
+      $('#labels').replaceChildren();
     }
     buildRadar(ts);
     $('#me').hidden = false;
@@ -187,20 +203,37 @@
       counts.forEach((c, f) => loaded[f] = c);
       holder.id = 'frames';
       $('#frames').replaceWith(holder);
+      if (!background && playing) frame = OFFSETS.length - 1;  // start on the newest frame
       show(frame); drawBar();
     };
-    holder.append(...OFFSETS.map((m, f) => {
+    const frames = OFFSETS.map((m, f) => {
       const d = document.createElement('div');
       d.className = 'layer frame' + (f === frame ? ' on' : '');
       d.append(...ts.map(t => img(fill(RADAR, { layer: layerName(m), z, x: t.x, y: t.y }) + '?v=' + v, t, () => {
+        if (my !== gen) return;
         counts[f].done++;
+        if (counts[f].done === counts[f].want) next();
         if (swapped) drawBar();
         // A background refresh swaps in only once every frame is ready, so the map never blanks.
         else if (counts.every(c => c.done >= c.want)) swap();
-      })));
+      }, true)));
       return d;
-    }));
-    if (background) { setTimeout(swap, 20_000); return; }
+    });
+    holder.append(...frames);
+    // Load newest first so something useful shows fast, then backfill older frames
+    // two at a time instead of firing ~100 tile requests at once.
+    const order = OFFSETS.map((_, f) => f).reverse();
+    function next() {
+      const f = order.shift();
+      if (f === undefined || my !== gen) return;
+      frames[f].querySelectorAll('img[data-src]').forEach(i => { i.src = i.dataset.src; i.removeAttribute('data-src'); });
+    }
+    next();                                   // newest frame alone first…
+    const second = setInterval(() => {        // …then keep two frames in flight
+      if (my !== gen) return clearInterval(second);
+      if (counts[OFFSETS.length - 1].done >= ts.length) { clearInterval(second); next(); }
+    }, 100);
+    if (background) { setTimeout(swap, 30_000); return; }
     swap();
   }
 
