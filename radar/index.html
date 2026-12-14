@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,shrink-to-fit=no">
+<meta name="application-name" content="Radar">
+<meta name="description" content="Animated precipitation radar around you, sized for Meta Ray-Ban Display.">
+<title>Radar</title>
+<style>
+  /* Additive display: black is see-through, so a near-black basemap mostly disappears
+     and the bright radar colors float in view. */
+  :root { --fg:#fff; --dim:#9aa; --accent:#5ff; --warn:#fc5; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:#000; color:var(--fg); height:100%; overflow:hidden;
+    font:20px/1.2 system-ui,-apple-system,sans-serif; touch-action:none; user-select:none; }
+  #map { position:absolute; inset:0; overflow:hidden; }
+  .layer { position:absolute; inset:0; }
+  .layer img { position:absolute; image-rendering:auto; pointer-events:none; }
+  #base { opacity:.9; }
+  .frame { opacity:0; }
+  .frame.on { opacity:.85; }
+  #labels { opacity:.95; }
+  #me { position:absolute; width:18px; height:18px; margin:-9px 0 0 -9px; border-radius:50%;
+    border:3px solid var(--accent); box-shadow:0 0 0 2px #000; }
+  #me::after { content:""; position:absolute; inset:4px; border-radius:50%; background:var(--accent); }
+  .hud { position:absolute; left:10px; right:10px; display:flex; align-items:baseline; gap:10px;
+    text-shadow:0 0 4px #000, 0 0 2px #000; }
+  #top { top:8px; }
+  #time { font-size:26px; font-weight:800; font-variant-numeric:tabular-nums; }
+  #time.latest { color:var(--accent); }
+  #play { font-size:16px; color:var(--dim); }
+  #where { margin-left:auto; font-size:15px; color:var(--dim); text-align:right; }
+  #bottom { bottom:14px; flex-direction:column; align-items:stretch; gap:5px; }
+  #bar { display:flex; gap:3px; height:8px; }
+  #bar i { flex:1; border-radius:3px; background:#333; }
+  #bar i.ok { background:#666; }
+  #bar i.cur { background:var(--accent); }
+  #row { display:flex; align-items:center; gap:10px; font-size:14px; color:var(--dim); }
+  #legend { display:flex; height:10px; width:150px; border-radius:3px; overflow:hidden; }
+  #legend i { flex:1; }
+  #scale { margin-left:auto; display:flex; flex-direction:column; align-items:flex-end; }
+  #scaleBar { height:6px; border:2px solid var(--fg); border-top:0; margin-top:2px; }
+  #status { position:absolute; left:0; right:0; top:44px; text-align:center; font-size:16px;
+    color:var(--warn); text-shadow:0 0 4px #000; }
+  #help { position:absolute; inset:0; background:rgba(0,0,0,.92); display:none; padding:40px 36px;
+    font-size:20px; line-height:1.5; }
+  #help.on { display:block; }
+  #help b { color:var(--accent); }
+  #attr { position:absolute; right:6px; bottom:0; font-size:9px; color:#556; }
+</style>
+</head>
+<body>
+<div id="map">
+  <div class="layer" id="base"></div>
+  <div class="layer" id="frames"></div>
+  <div class="layer" id="labels"></div>
+  <div id="me" hidden></div>
+</div>
+<div class="hud" id="top"><span id="time">Radar</span><span id="play"></span><span id="where">Locating…</span></div>
+<div id="status"></div>
+<div class="hud" id="bottom">
+  <div id="bar"></div>
+  <div id="row"><span>light</span><span id="legend"></span><span>heavy</span>
+    <span id="scale"><span id="scaleTxt"></span><span id="scaleBar"></span></span></div>
+</div>
+<div id="help">
+  <b>Swipe up / down</b>: zoom in / out<br>
+  <b>Swipe left / right</b>: step back / forward in time<br>
+  <b>Pinch (tap)</b>: play / pause<br>
+  <b>Long press or H</b>: this help<br><br>
+  <span style="color:var(--dim);font-size:16px">NEXRAD reflectivity, last 55 min in 5 min steps.
+  Info only, not for safety decisions.</span>
+</div>
+<div id="attr">Radar: Iowa Env. Mesonet / NWS · Map © OpenStreetMap, © CARTO</div>
+<script>
+(() => {
+  // ---- Config ----------------------------------------------------------
+  // US NEXRAD composite (N0Q, ~500 m) from Iowa Environmental Mesonet's tile cache.
+  // Loaded as <img>, so no CORS or relay is needed. Offsets -m05m … -m55m are 5 to 55 min
+  // older than the current mosaic, which IEM refreshes every 5 minutes.
+  const RADAR = 'https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/{layer}/{z}/{x}/{y}.png';
+  const OFFSETS = [55, 50, 45, 40, 35, 30, 25, 20, 15, 10, 5, 0];
+  const layerName = m => m ? `nexrad-n0q-m${String(m).padStart(2, '0')}m` : 'nexrad-n0q';
+  // CARTO dark basemap, split so place names can sit on top of the radar.
+  const CARTO = 'https://{s}.basemaps.cartocdn.com/{style}/{z}/{x}/{y}.png';
+  const TILE = 384;              // 256 px tiles drawn at 1.5x so labels read on 600x600
+  const ZMIN = 4, ZMAX = 10;
+  const FRAME_MS = 450, HOLD_MS = 1800, REFRESH_MS = 5 * 60_000;
+  const FALLBACK = { lat: 43.0125, lon: -83.6875, name: 'Flint (default)' };
+
+  const $ = s => document.querySelector(s);
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const store = (k, v) => { try { v === undefined ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
+  const load = k => { try { return localStorage.getItem(k); } catch { return null; } };
+
+  let z = +(hash.get('z') || load('radar.z') || 7);
+  z = Math.max(ZMIN, Math.min(ZMAX, z || 7));
+  let center = null, source = '';
+  let frame = OFFSETS.length - 1, playing = true, timer = null, bucket = 0, gen = 0;
+  const loaded = OFFSETS.map(() => ({ want: 0, done: 0 }));
+
+  // ---- Location: #lat=&lon= > GPS > last fix > Flint -----------------------
+  const hLat = parseFloat(hash.get('lat')), hLon = parseFloat(hash.get('lon'));
+  const fixed = isFinite(hLat) && isFinite(hLon);
+  const demo = hash.get('demo') === '1';
+  if (fixed) setCenter(hLat, hLon, 'Pinned');
+  else if (demo) setCenter(FALLBACK.lat, FALLBACK.lon, 'Demo: Flint');
+  else {
+    const last = JSON.parse(load('radar.last') || 'null');
+    setCenter(...(last ? [last.lat, last.lon, 'Last fix'] : [FALLBACK.lat, FALLBACK.lon, FALLBACK.name]));
+    if ('geolocation' in navigator) {
+      navigator.geolocation.watchPosition(p => {
+        const { latitude: lat, longitude: lon, accuracy } = p.coords;
+        store('radar.last', JSON.stringify({ lat, lon }));
+        // Only rebuild the tiles when we've moved enough to notice (~1/8 of the view).
+        const moved = !center || Math.abs(px(lat, lon).x - px(center.lat, center.lon).x) > innerWidth / 8
+                               || Math.abs(px(lat, lon).y - px(center.lat, center.lon).y) > innerHeight / 8;
+        setCenter(lat, lon, `GPS ±${accuracy < 1000 ? Math.round(accuracy * 3.28084) + ' ft' : (accuracy / 1609).toFixed(1) + ' mi'}`, !moved);
+      }, () => { source += ' · no GPS'; showWhere(); },
+      { enableHighAccuracy: false, maximumAge: 120_000, timeout: 20_000 });
+    } else { source += ' · no GPS'; }
+  }
+
+  function setCenter(lat, lon, why, labelOnly) {
+    const first = !center;
+    if (!labelOnly) center = { lat, lon };
+    source = why;
+    showWhere();
+    if (!first && !labelOnly) build();
+  }
+  function showWhere() {
+    $('#where').textContent = `${center.lat.toFixed(2)}, ${center.lon.toFixed(2)} · ${source}`;
+  }
+
+  // ---- Web Mercator ---------------------------------------------------------
+  function px(lat, lon, zz = z) {
+    const W = TILE * 2 ** zz, s = Math.sin(lat * Math.PI / 180);
+    return { x: (lon + 180) / 360 * W, y: (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * W };
+  }
+
+  // ---- Tiles -------------------------------------------------------------------
+  function tiles() {
+    const c = px(center.lat, center.lon), w = innerWidth, h = innerHeight, n = 2 ** z;
+    const ox = c.x - w / 2, oy = c.y - h / 2, out = [];
+    for (let ty = Math.floor(oy / TILE); ty <= Math.floor((oy + h) / TILE); ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (let tx = Math.floor(ox / TILE); tx <= Math.floor((ox + w) / TILE); tx++)
+        out.push({ x: ((tx % n) + n) % n, y: ty, left: tx * TILE - ox, top: ty * TILE - oy });
+    }
+    return out;
+  }
+  function img(src, t, onDone) {
+    const i = new Image();
+    i.decoding = 'async';
+    i.width = i.height = TILE;
+    i.style.left = Math.round(t.left) + 'px'; i.style.top = Math.round(t.top) + 'px';
+    if (onDone) { i.onload = onDone; i.onerror = () => { i.style.visibility = 'hidden'; onDone(); }; }
+    else i.onerror = () => { i.style.visibility = 'hidden'; };
+    i.src = src;
+    return i;
+  }
+  const fill = (tpl, o) => tpl.replace(/\{(\w+)\}/g, (_, k) => o[k]);
+
+  function build() {
+    const ts = tiles();
+    const sub = 'abcd';
+    for (const [id, style] of [['#base', 'dark_nolabels'], ['#labels', 'dark_only_labels']]) {
+      $(id).replaceChildren(...ts.map(t => img(fill(CARTO, { s: sub[(t.x + t.y) % 4], style, z, x: t.x, y: t.y }), t)));
+    }
+    buildRadar(ts);
+    $('#me').hidden = false;
+    $('#me').style.left = innerWidth / 2 + 'px'; $('#me').style.top = innerHeight / 2 + 'px';
+    drawScale();
+    store('radar.z', z);
+  }
+
+  function buildRadar(ts = tiles(), background = false) {
+    // Cache-bust per 5-minute window so a refresh gets the newest mosaic.
+    const v = Math.floor(Date.now() / 300_000), my = ++gen;
+    const counts = OFFSETS.map(() => ({ want: ts.length, done: 0 }));
+    const holder = document.createElement('div');
+    holder.className = 'layer';
+    let swapped = false;
+    const swap = () => {
+      if (swapped || my !== gen) return; swapped = true;  // a newer build (e.g. zoom) wins
+      bucket = v;
+      counts.forEach((c, f) => loaded[f] = c);
+      holder.id = 'frames';
+      $('#frames').replaceWith(holder);
+      show(frame); drawBar();
+    };
+    holder.append(...OFFSETS.map((m, f) => {
+      const d = document.createElement('div');
+      d.className = 'layer frame' + (f === frame ? ' on' : '');
+      d.append(...ts.map(t => img(fill(RADAR, { layer: layerName(m), z, x: t.x, y: t.y }) + '?v=' + v, t, () => {
+        counts[f].done++;
+        if (swapped) drawBar();
+        // A background refresh swaps in only once every frame is ready, so the map never blanks.
+        else if (counts.every(c => c.done >= c.want)) swap();
+      })));
+      return d;
+    }));
+    if (background) { setTimeout(swap, 20_000); return; }
+    swap();
+  }
+
+  // ---- Animation -----------------------------------------------------------------
+  const ready = f => loaded[f].done >= loaded[f].want;
+  function show(f) {
+    const ds = $('#frames').children;
+    ds[frame]?.classList.remove('on');
+    frame = f;
+    ds[frame]?.classList.add('on');
+    const m = OFFSETS[frame], el = $('#time');
+    el.textContent = m ? `−${m} min` : 'Latest';
+    el.classList.toggle('latest', !m);
+    drawBar();
+  }
+  function tick() {
+    clearTimeout(timer);
+    if (!playing) return;
+    const last = OFFSETS.length - 1;
+    let next = frame >= last ? 0 : frame + 1;
+    // Skip frames still loading so the loop never stalls on a gray map.
+    for (let k = 0; k < OFFSETS.length && !ready(next) && next !== last; k++) next = (next + 1) % OFFSETS.length;
+    show(next);
+    timer = setTimeout(tick, next === last ? HOLD_MS : FRAME_MS);
+  }
+  function setPlaying(p) {
+    playing = p;
+    $('#play').textContent = p ? '▶' : '❚❚ paused';
+    if (p) tick(); else clearTimeout(timer);
+  }
+  function step(d) {
+    setPlaying(false);
+    show(Math.max(0, Math.min(OFFSETS.length - 1, frame + d)));
+  }
+  function zoom(d) {
+    const nz = Math.max(ZMIN, Math.min(ZMAX, z + d));
+    if (nz === z) { flash(d > 0 ? 'Max zoom' : 'Min zoom'); return; }
+    z = nz; build();
+  }
+
+  function drawBar() {
+    const bar = $('#bar');
+    if (bar.children.length !== OFFSETS.length) bar.replaceChildren(...OFFSETS.map(() => document.createElement('i')));
+    [...bar.children].forEach((el, f) => el.className = f === frame ? 'cur' : ready(f) ? 'ok' : '');
+  }
+  function drawScale() {
+    // Pick a round distance that fits in ~120 px at this zoom and latitude.
+    const mPerPx = 40075016.7 * Math.cos(center.lat * Math.PI / 180) / (TILE * 2 ** z);
+    const miles = 120 * mPerPx / 1609.34;
+    const nice = [0.25, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500].reduce((a, b) => b <= miles ? b : a, 0.25);
+    $('#scaleTxt').textContent = `${nice} mi · z${z}`;
+    $('#scaleBar').style.width = Math.round(nice * 1609.34 / mPerPx) + 'px';
+  }
+  let flashT;
+  function flash(msg, ms = 1500) {
+    $('#status').textContent = msg;
+    clearTimeout(flashT); flashT = setTimeout(() => $('#status').textContent = '', ms);
+  }
+  // NWS-style reflectivity colors, light to heavy (approx. 15 to 70 dBZ).
+  $('#legend').append(...['#04e9e7', '#019ff4', '#0300f4', '#02fd02', '#01c501', '#008e00', '#fdf802',
+    '#e5bc00', '#fd9500', '#fd0000', '#d40000', '#bc0000', '#f800fd', '#9854c6']
+    .map(c => { const i = document.createElement('i'); i.style.background = c; return i; }));
+
+  // ---- Input ----------------------------------------------------------------------
+  // Neural Band gestures show up as arrow keys / Enter, wheel, or taps depending on the
+  // gesture and runtime, so accept all of them.
+  const help = on => $('#help').classList.toggle('on', on ?? !$('#help').classList.contains('on'));
+  addEventListener('keydown', e => {
+    const k = e.key;
+    if ($('#help').classList.contains('on') && k !== 'h') { help(false); e.preventDefault(); return; }
+    if (k === 'ArrowUp' || k === '+' || k === '=') zoom(1);
+    else if (k === 'ArrowDown' || k === '-') zoom(-1);
+    else if (k === 'ArrowLeft') step(-1);
+    else if (k === 'ArrowRight') step(1);
+    else if (k === 'Enter' || k === ' ') setPlaying(!playing);
+    else if (k === 'h' || k === '?') help();
+    else if (k === 'r') { buildRadar(undefined, true); flash('Refreshing radar'); }
+    else return;
+    e.preventDefault();
+  });
+  let wheelLock = 0;
+  addEventListener('wheel', e => {
+    e.preventDefault();
+    const now = Date.now(); if (now < wheelLock) return;
+    if (Math.abs(e.deltaY) >= Math.abs(e.deltaX) && Math.abs(e.deltaY) > 2) zoom(e.deltaY < 0 ? 1 : -1);
+    else if (Math.abs(e.deltaX) > 2) step(e.deltaX > 0 ? 1 : -1);
+    wheelLock = now + 300;
+  }, { passive: false });
+  let t0 = null, pressT = null;
+  addEventListener('pointerdown', e => {
+    t0 = { x: e.clientX, y: e.clientY, t: Date.now() };
+    pressT = setTimeout(() => { help(); t0 = null; }, 700);
+  });
+  addEventListener('pointerup', e => {
+    clearTimeout(pressT);
+    if (!t0) return;
+    const dx = e.clientX - t0.x, dy = e.clientY - t0.y; t0 = null;
+    if ($('#help').classList.contains('on')) { help(false); return; }
+    if (Math.abs(dy) > 30 && Math.abs(dy) >= Math.abs(dx)) zoom(dy < 0 ? 1 : -1);
+    else if (Math.abs(dx) > 30) step(dx < 0 ? 1 : -1);
+    else setPlaying(!playing);
+  });
+  addEventListener('pointercancel', () => { clearTimeout(pressT); t0 = null; });
+  addEventListener('contextmenu', e => e.preventDefault());
+  addEventListener('resize', () => build());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { clearTimeout(timer); return; }
+    if (Math.floor(Date.now() / 300_000) !== bucket) buildRadar(undefined, true);
+    if (playing) tick();
+  });
+  setInterval(() => { if (!document.hidden) buildRadar(undefined, true); }, REFRESH_MS);
+
+  // ---- Go ---------------------------------------------------------------------------
+  build();
+  show(frame);
+  setPlaying(true);
+  if (!load('radar.helped')) { help(true); store('radar.helped', '1'); }
+})();
+</script>
+</body>
+</html>
