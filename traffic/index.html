@@ -108,6 +108,7 @@
   <small>Info only. Don't read this while driving.</small>
 </div>
 <div id="attr" style="display:none">Traffic © TomTom · Map © OpenStreetMap contributors</div>
+<script src="../lib/geo.js?v=1"></script>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------------
@@ -327,7 +328,9 @@
   function locWarning() {
     if (onGps()) return '';
     const why = source.split(' · ')[1] || 'waiting for GPS';
-    return `Not on GPS (${why}): showing ${source.split(' · ')[0] === 'Last fix' ? 'your last fix' : 'Flint'}. Allow Location in this app's menu > Permissions.`;
+    const tip = /blocked/.test(why) ? " Allow Location in this app's menu > Permissions."
+      : ' Retrying on its own; check the Meta AI app has Location on your iPhone.';
+    return `Not on GPS (${why}): showing ${source.startsWith('Last fix') ? 'your last fix' : 'Flint'}.` + tip;
   }
 
   // ---- Render: map -------------------------------------------------------------------
@@ -474,36 +477,23 @@
     clearTimeout(flashT); flashT = setTimeout(() => $('#status').textContent = '', ms);
   }
 
-  // ---- Location (same pattern as /radar/) -----------------------------------------------
-  // Glasses web apps get location from the paired phone. Per Meta's docs getCurrentPosition
-  // honors only `timeout`, and watchPosition only `enableHighAccuracy`.
+  // ---- Location (shared helper: ../lib/geo.js) -------------------------------------------
+  // The helper restarts the watch on resume, re-asks when it goes quiet, retries with backoff,
+  // and shares the last fix with /radar/ and /cams/.
   const hLat = parseFloat(hash.get('lat')), hLon = parseFloat(hash.get('lon'));
   const pinned = isFinite(hLat) && isFinite(hLon);
-  let gotFix = false, retryT = null, watchId = null, baseLabel = '';
+  let baseLabel = '', geo = null;
   function setMe(lat, lon, why) {
     me = { lat, lon }; source = why;
     if (raw.length) rank();
     // Refetch when we've moved a few miles from where we last fetched; otherwise just re-rank.
     if (!fetchedFrom || dist(fetchedFrom, me) > 3) refresh(); else render();
   }
-  function onPos(p) {
-    const { latitude: lat, longitude: lon, accuracy } = p.coords;
-    gotFix = true; clearTimeout(retryT);
-    store('traffic.last', JSON.stringify({ lat, lon }));
-    const acc = accuracy == null ? '' : ` ±${accuracy < 1000 ? Math.round(accuracy * 3.28084) + ' ft' : (accuracy / 1609).toFixed(1) + ' mi'}`;
-    setMe(lat, lon, 'GPS' + acc);
-  }
-  function onErr(e) {
-    if (gotFix) return;
-    const why = { 1: 'location blocked', 2: 'no position from phone', 3: 'location timed out' }[e && e.code] || 'location unavailable';
-    source = `${baseLabel} · ${why}`; render();
-    clearTimeout(retryT); retryT = setTimeout(locate, 60_000);
-  }
+  function onFix(f) { baseLabel = 'Last fix'; setMe(f.lat, f.lon, 'GPS' + GlassesGeo.accText(f.acc)); }
+  function onLost(why) { source = `${baseLabel} · ${why}`; render(); }
   function locate() {
     if (pinned || demo) return;
-    if (!('geolocation' in navigator)) { source = `${baseLabel} · no location API`; showWhere(); return; }
-    navigator.geolocation.getCurrentPosition(onPos, onErr, { timeout: 30_000 });
-    if (watchId === null) watchId = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true });
+    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost });
   }
 
   // ---- Demo data (fake, around Flint) ------------------------------------------------------
@@ -596,12 +586,12 @@
   setInterval(() => { if (!document.hidden) drawUpdated(); }, 30_000);
 
   // ---- Go -----------------------------------------------------------------------------------
-  // Start from a pinned spot, demo, or the last fix (this page's or /radar/'s), then ask GPS.
+  // Start from a pinned spot, demo, or the last fix (shared by all pages), then ask GPS.
   if (pinned) setMe(hLat, hLon, 'Pinned');
   else if (demo) setMe(FALLBACK.lat, FALLBACK.lon, 'Demo: Flint');
   else {
-    const last = JSON.parse(load('traffic.last') || load('radar.last') || 'null');
-    baseLabel = last ? 'Last fix' : 'Flint (default)';
+    const last = GlassesGeo.last();
+    baseLabel = last ? `Last fix ${GlassesGeo.ago(last.t)}` : 'Flint (default)';
     setMe(...(last ? [last.lat, last.lon] : [FALLBACK.lat, FALLBACK.lon]), baseLabel);
   }
   if (view === 'map') overview(); else setView('list');

@@ -25,6 +25,7 @@
   #age { font-variant-numeric:tabular-nums; }
   #age.old { color:var(--warn); }
   #pos { margin-left:auto; font-variant-numeric:tabular-nums; }
+  #pos.warn { color:var(--warn); }
   #dots { position:absolute; left:0; right:0; bottom:44px; display:flex; justify-content:center; gap:5px; }
   #dots i { width:7px; height:7px; border-radius:50%; background:#444; }
   #dots i.cur { background:var(--accent); }
@@ -54,6 +55,7 @@
 </div>
 <div id="attr">Images: MDOT Mi Drive</div>
 <script src="cams.js"></script>
+<script src="../lib/geo.js?v=1"></script>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------------------
@@ -78,7 +80,11 @@
 
   // ---- Which cameras: #ids=2124,2158 (a route, in order) > nearest to you ------------
   const routeIds = (hash.get('ids') || '').split(',').map(Number).filter(id => byId.has(id));
-  let here = JSON.parse(load('cams.last') || 'null') || FALLBACK;
+  // Where "nearest" is measured from: #lat=&lon= > live GPS > last fix (any page) > Flint.
+  const hLat = parseFloat(hash.get('lat')), hLon = parseFloat(hash.get('lon'));
+  const pinned = isFinite(hLat) && isFinite(hLon);
+  let here = pinned ? { lat: hLat, lon: hLon } : GlassesGeo.last() || FALLBACK;
+  let gpsNote = pinned || routeIds.length ? '' : GlassesGeo.last() ? 'last fix' : 'Flint, no GPS yet';
   let list = [], idx = 0;
   const km = (a, b) => {
     const r = Math.PI / 180, x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) * r / 2), y = (b.lat - a.lat) * r;
@@ -97,6 +103,13 @@
     $('#dots').replaceChildren(...list.map(() => document.createElement('i')));
   }
 
+  function showPos() {
+    const c = list[idx]; if (!c) return;
+    $('#pos').textContent = `${idx + 1}/${list.length}` + (routeIds.length ? '' : ` · ${(km(here, c) * 0.621).toFixed(1)} mi`)
+      + (gpsNote ? ` · ${gpsNote}` : '');
+    $('#pos').classList.toggle('warn', !!gpsNote);
+  }
+
   // ---- Showing a camera ----------------------------------------------------------------
   let gen = 0, loadedAt = 0, timer = null, okOnce = false;
   function show(i) {
@@ -106,7 +119,7 @@
     store('cams.cur', String(c.id));
     $('#name').textContent = `${c.route} @ ${c.at}`;
     $('#dir').textContent = DIRS[c.dir] || '';
-    $('#pos').textContent = `${idx + 1}/${list.length}` + (routeIds.length ? '' : ` · ${(km(here, c) * 0.621).toFixed(1)} mi`);
+    showPos();
     [...$('#dots').children].forEach((d, j) => d.classList.toggle('cur', j === idx));
     $('#cam').classList.add('stale');
     okOnce = false; loadedAt = 0;
@@ -140,15 +153,20 @@
   }
   setInterval(tickAge, 1000);
 
-  // ---- Location (phone GPS via navigator.geolocation) -------------------------------
+  // ---- Location (shared helper: ../lib/geo.js) ---------------------------------------
+  // Was a single 15 s one-shot with errors swallowed: if the phone was slow once, the list
+  // stayed on the old spot for the whole session. Now it watches, retries and resumes.
+  let geo = null;
+  function onFix(f) {
+    const moved = km(here, f) > 1, far = km(here, f) > 5;
+    here = { lat: f.lat, lon: f.lon }; gpsNote = '';
+    // A big jump (e.g. first real fix after starting from Flint) goes to the nearest cam.
+    if (moved) { buildList(far ? null : list[idx]?.id); show(idx); } else showPos();
+  }
+  function onLost(why) { gpsNote = why; showPos(); }
   function locate() {
-    if (routeIds.length || !navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(p => {
-      const { latitude: lat, longitude: lon } = p.coords;
-      const moved = km(here, { lat, lon }) > 1;
-      here = { lat, lon }; store('cams.last', JSON.stringify(here));
-      if (moved) { const cur = list[idx]?.id; buildList(cur); show(idx); }
-    }, () => {}, { timeout: 15000 });
+    if (routeIds.length || pinned) return;
+    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost });
   }
 
   // ---- Input: Neural Band arrives as arrow keys / Enter, wheel, or taps -----------------
@@ -163,6 +181,7 @@
     else if (k === 'ArrowDown') fill(false);
     else if (k === 'Enter' || k === ' ') { $('#status').textContent = 'Refreshing…'; refresh(); }
     else if (k === 'h' || k === '?') help();
+    else if (k === 'g') { $('#status').textContent = 'Asking for location…'; locate(); }
     else return;
     e.preventDefault();
   });

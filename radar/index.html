@@ -76,6 +76,7 @@
   Info only, not for safety decisions.</span>
 </div>
 <div id="attr">Radar: Iowa Env. Mesonet / NWS · Map © OpenStreetMap contributors<span id="cartoAttr" hidden>, © CARTO</span></div>
+<script src="../lib/geo.js?v=1"></script>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------
@@ -111,43 +112,30 @@
   let frame = OFFSETS.length - 1, playing = true, timer = null, bucket = 0, gen = 0;
   const loaded = OFFSETS.map(() => ({ want: 0, done: 0 }));
 
-  // ---- Location: #lat=&lon= > GPS > last fix > Flint -----------------------
+  // ---- Location: #lat=&lon= > GPS > last fix (any page) > Flint ------------
+  // GPS plumbing (watch restarts, retries, shared last fix) lives in ../lib/geo.js.
   const hLat = parseFloat(hash.get('lat')), hLon = parseFloat(hash.get('lon'));
   const fixed = isFinite(hLat) && isFinite(hLon);
   const demo = hash.get('demo') === '1';
+  let baseLabel = FALLBACK.name, geo = null;
   if (fixed) setCenter(hLat, hLon, 'Pinned');
   else if (demo) setCenter(FALLBACK.lat, FALLBACK.lon, 'Demo: Flint');
   else {
-    const last = JSON.parse(load('radar.last') || 'null');
-    setCenter(...(last ? [last.lat, last.lon, 'Last fix'] : [FALLBACK.lat, FALLBACK.lon, FALLBACK.name]));
+    const last = GlassesGeo.last();
+    if (last) baseLabel = `Last fix ${GlassesGeo.ago(last.t)}`;
+    setCenter(...(last ? [last.lat, last.lon] : [FALLBACK.lat, FALLBACK.lon]), baseLabel);
   }
-
-  // Glasses web apps get location from the paired phone through navigator.geolocation.
-  // One-shot first (fast), then a watch. Per Meta's docs, getCurrentPosition only honors
-  // `timeout`, and watchPosition only honors `enableHighAccuracy`.
-  let gotFix = false, baseLabel = source, retryT = null;
-  function onPos(p) {
-    const { latitude: lat, longitude: lon, accuracy } = p.coords;
-    gotFix = true; clearTimeout(retryT);
-    store('radar.last', JSON.stringify({ lat, lon }));
+  function onFix(f) {
     // Only rebuild the tiles when we've moved enough to notice (~1/8 of the view).
-    const moved = Math.abs(px(lat, lon).x - px(center.lat, center.lon).x) > innerWidth / 8
-               || Math.abs(px(lat, lon).y - px(center.lat, center.lon).y) > innerHeight / 8;
-    const acc = accuracy == null ? '' : ` ±${accuracy < 1000 ? Math.round(accuracy * 3.28084) + ' ft' : (accuracy / 1609).toFixed(1) + ' mi'}`;
-    setCenter(lat, lon, 'GPS' + acc, !moved);
+    const moved = Math.abs(px(f.lat, f.lon).x - px(center.lat, center.lon).x) > innerWidth / 8
+               || Math.abs(px(f.lat, f.lon).y - px(center.lat, center.lon).y) > innerHeight / 8;
+    baseLabel = 'Last fix';
+    setCenter(f.lat, f.lon, 'GPS' + GlassesGeo.accText(f.acc), !moved);
   }
-  function onErr(e) {
-    if (gotFix) return;   // keep showing the last good fix
-    const why = { 1: 'location blocked', 2: 'no position from phone', 3: 'location timed out' }[e && e.code] || 'location unavailable';
-    source = `${baseLabel} · ${why}`; showWhere();
-    clearTimeout(retryT); retryT = setTimeout(locate, 60_000);   // keep trying quietly
-  }
-  let watchId = null;
+  function onLost(why) { source = `${baseLabel} · ${why}`; showWhere(); }
   function locate() {
     if (fixed || demo) return;
-    if (!('geolocation' in navigator)) { source = `${baseLabel} · no location API`; showWhere(); return; }
-    navigator.geolocation.getCurrentPosition(onPos, onErr, { timeout: 30_000 });
-    if (watchId === null) watchId = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true });
+    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost });
   }
 
   function setCenter(lat, lon, why, labelOnly) {
