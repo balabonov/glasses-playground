@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,shrink-to-fit=no">
+<meta name="application-name" content="Cams">
+<meta name="description" content="MDOT Mi Drive traffic camera snapshots, sized for Meta Ray-Ban Display.">
+<title>Cams</title>
+<style>
+  :root { --fg:#fff; --dim:#9aa; --accent:#5ff; --warn:#fc5; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:#000; color:var(--fg); height:100%; overflow:hidden;
+    font:20px/1.2 system-ui,-apple-system,sans-serif; touch-action:none; user-select:none; }
+  #view { position:absolute; left:0; right:0; top:62px; bottom:62px; display:flex;
+    align-items:center; justify-content:center; overflow:hidden; }
+  /* 1920x1080 snapshots: "fit" shows the whole frame, "fill" crops the sides for a bigger view. */
+  #cam { max-width:100%; max-height:100%; object-fit:contain; display:block; }
+  #view.fill #cam { width:100%; height:100%; max-width:none; max-height:none; object-fit:cover; }
+  #cam.stale { opacity:.45; }
+  .hud { position:absolute; left:12px; right:12px; display:flex; align-items:baseline; gap:10px; }
+  #top { top:10px; }
+  #name { font-size:28px; font-weight:800; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #dir { margin-left:auto; font-size:18px; color:var(--accent); white-space:nowrap; }
+  #bottom { bottom:12px; font-size:17px; color:var(--dim); }
+  #age { font-variant-numeric:tabular-nums; }
+  #age.old { color:var(--warn); }
+  #pos { margin-left:auto; font-variant-numeric:tabular-nums; }
+  #dots { position:absolute; left:0; right:0; bottom:44px; display:flex; justify-content:center; gap:5px; }
+  #dots i { width:7px; height:7px; border-radius:50%; background:#444; }
+  #dots i.cur { background:var(--accent); }
+  #status { position:absolute; left:0; right:0; top:50%; text-align:center; font-size:20px;
+    color:var(--warn); text-shadow:0 0 4px #000, 0 0 2px #000; transform:translateY(-50%); pointer-events:none; }
+  #help { position:absolute; inset:0; background:rgba(0,0,0,.94); display:none; padding:36px 34px;
+    font-size:20px; line-height:1.5; }
+  #help.on { display:block; }
+  #help b { color:var(--accent); }
+  #attr { position:absolute; right:6px; bottom:0; font-size:9px; color:#556; }
+</style>
+</head>
+<body>
+<div class="hud" id="top"><span id="name">Cams</span><span id="dir"></span></div>
+<div id="view"><img id="cam" alt=""></div>
+<div id="status">Loading…</div>
+<div id="dots"></div>
+<div class="hud" id="bottom"><span id="age"></span><span id="pos"></span></div>
+<div id="help">
+  <b>Swipe left / right</b>: previous / next camera<br>
+  <b>Swipe up / down</b>: fill / fit the frame<br>
+  <b>Pinch (tap)</b>: refresh now<br>
+  <b>Long press or H</b>: this help<br><br>
+  <span style="color:var(--dim);font-size:16px">Cameras are sorted nearest first from your
+  location (Flint if none). Snapshots refresh every 10 s; MDOT updates them about that often.
+  Info only. Don't watch this while driving.</span>
+</div>
+<div id="attr">Images: MDOT Mi Drive</div>
+<script src="cams.js"></script>
+<script>
+(() => {
+  // ---- Config ----------------------------------------------------------------------
+  // Mi Drive serves each camera as a ~1920x1080 JPEG at micamerasimages.net/<name>.jpg,
+  // re-rendered every ~10 s. Loading it as <img> works cross-origin with no CORS or relay.
+  // The camera list itself has no CORS, so cams.js is a baked snapshot of it.
+  const REFRESH_MS = 10_000, STALE_MS = 45_000, MAX_LIST = 20;
+  const FALLBACK = { lat: 43.0125, lon: -83.6875 };
+  const DIRS = { n: 'Near lanes NB', s: 'Near lanes SB', e: 'Near lanes EB', w: 'Near lanes WB' };
+
+  const $ = s => document.querySelector(s);
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const load = k => { try { return localStorage.getItem(k); } catch { return null; } };
+
+  const ALL = (window.MDOT_CAMS || []).map(([id, lat, lon, route, at, county, dir, img]) =>
+    ({ id, lat, lon, route, at, county, dir, img }));
+  const byId = new Map(ALL.map(c => [c.id, c]));
+  const imgUrl = c => c.img.startsWith('~') ? `https://micamerasimages.net/${c.img.slice(1)}.jpg`
+    : c.img.startsWith('R') ? `https://mdotjboss.state.mi.us/docs/drive/camfiles/rwis/${c.img.slice(1)}.jpg`
+    : c.img;
+
+  // ---- Which cameras: #ids=2124,2158 (a route, in order) > nearest to you ------------
+  const routeIds = (hash.get('ids') || '').split(',').map(Number).filter(id => byId.has(id));
+  let here = JSON.parse(load('cams.last') || 'null') || FALLBACK;
+  let list = [], idx = 0;
+  const km = (a, b) => {
+    const r = Math.PI / 180, x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) * r / 2), y = (b.lat - a.lat) * r;
+    return 6371 * Math.hypot(x, y);
+  };
+  function buildList(keepId) {
+    if (routeIds.length) list = routeIds.map(id => byId.get(id));
+    else {
+      // Skip duplicate feeds (same image under two ids) so swiping always shows something new.
+      const seen = new Set();
+      list = ALL.slice().sort((a, b) => km(here, a) - km(here, b))
+        .filter(c => !seen.has(c.img) && seen.add(c.img)).slice(0, MAX_LIST);
+    }
+    const start = keepId;
+    idx = Math.max(0, list.findIndex(c => c.id === start));
+    $('#dots').replaceChildren(...list.map(() => document.createElement('i')));
+  }
+
+  // ---- Showing a camera ----------------------------------------------------------------
+  let gen = 0, loadedAt = 0, timer = null, okOnce = false;
+  function show(i) {
+    if (!list.length) { $('#status').textContent = 'No cameras'; return; }
+    idx = (i + list.length) % list.length;
+    const c = list[idx];
+    store('cams.cur', String(c.id));
+    $('#name').textContent = `${c.route} @ ${c.at}`;
+    $('#dir').textContent = DIRS[c.dir] || '';
+    $('#pos').textContent = `${idx + 1}/${list.length}` + (routeIds.length ? '' : ` · ${(km(here, c) * 0.621).toFixed(1)} mi`);
+    [...$('#dots').children].forEach((d, j) => d.classList.toggle('cur', j === idx));
+    $('#cam').classList.add('stale');
+    okOnce = false; loadedAt = 0;
+    $('#status').textContent = 'Loading…';
+    refresh();
+  }
+  function refresh() {
+    clearTimeout(timer);
+    const my = ++gen, c = list[idx], im = new Image();
+    // Preload off-screen and swap on success, so a slow or failed fetch never blanks the view.
+    im.onload = () => {
+      if (my !== gen) return;
+      $('#cam').src = im.src; $('#cam').classList.remove('stale');
+      loadedAt = Date.now(); okOnce = true; $('#status').textContent = '';
+      tickAge(); schedule();
+    };
+    im.onerror = () => {
+      if (my !== gen) return;
+      $('#status').textContent = okOnce ? '' : 'Camera offline';
+      if (!okOnce) $('#cam').removeAttribute('src');
+      schedule();
+    };
+    im.src = imgUrl(c) + (imgUrl(c).includes('?') ? '&' : '?') + 't=' + Date.now();
+  }
+  const schedule = () => { clearTimeout(timer); if (!document.hidden) timer = setTimeout(refresh, REFRESH_MS); };
+  function tickAge() {
+    if (!loadedAt) { $('#age').textContent = ''; return; }
+    const s = Math.round((Date.now() - loadedAt) / 1000);
+    $('#age').textContent = s < 5 ? 'Live · just now' : `Updated ${s}s ago`;
+    $('#age').classList.toggle('old', Date.now() - loadedAt > STALE_MS);
+  }
+  setInterval(tickAge, 1000);
+
+  // ---- Location (phone GPS via navigator.geolocation) -------------------------------
+  function locate() {
+    if (routeIds.length || !navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(p => {
+      const { latitude: lat, longitude: lon } = p.coords;
+      const moved = km(here, { lat, lon }) > 1;
+      here = { lat, lon }; store('cams.last', JSON.stringify(here));
+      if (moved) { const cur = list[idx]?.id; buildList(cur); show(idx); }
+    }, () => {}, { timeout: 15000 });
+  }
+
+  // ---- Input: Neural Band arrives as arrow keys / Enter, wheel, or taps -----------------
+  const fill = on => { $('#view').classList.toggle('fill', on); store('cams.fill', on ? '1' : ''); };
+  const help = on => $('#help').classList.toggle('on', on ?? !$('#help').classList.contains('on'));
+  addEventListener('keydown', e => {
+    const k = e.key;
+    if ($('#help').classList.contains('on') && k !== 'h') { help(false); e.preventDefault(); return; }
+    if (k === 'ArrowRight') show(idx + 1);
+    else if (k === 'ArrowLeft') show(idx - 1);
+    else if (k === 'ArrowUp') fill(true);
+    else if (k === 'ArrowDown') fill(false);
+    else if (k === 'Enter' || k === ' ') { $('#status').textContent = 'Refreshing…'; refresh(); }
+    else if (k === 'h' || k === '?') help();
+    else return;
+    e.preventDefault();
+  });
+  let wheelLock = 0;
+  addEventListener('wheel', e => {
+    e.preventDefault();
+    const now = Date.now(); if (now < wheelLock) return;
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 2) show(idx + (e.deltaX > 0 ? 1 : -1));
+    else if (Math.abs(e.deltaY) > 2) fill(e.deltaY < 0);
+    wheelLock = now + 350;
+  }, { passive: false });
+  let t0 = null, pressT = null;
+  addEventListener('pointerdown', e => {
+    t0 = { x: e.clientX, y: e.clientY };
+    pressT = setTimeout(() => { help(); t0 = null; }, 700);
+  });
+  addEventListener('pointerup', e => {
+    clearTimeout(pressT);
+    if (!t0) return;
+    const dx = e.clientX - t0.x, dy = e.clientY - t0.y; t0 = null;
+    if ($('#help').classList.contains('on')) { help(false); return; }
+    if (Math.abs(dx) > 30 && Math.abs(dx) >= Math.abs(dy)) show(idx + (dx < 0 ? 1 : -1));
+    else if (Math.abs(dy) > 30) fill(dy < 0);
+    else refresh();
+  });
+  addEventListener('pointercancel', () => { clearTimeout(pressT); t0 = null; });
+  addEventListener('contextmenu', e => e.preventDefault());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearTimeout(timer); else refresh();
+  });
+
+  // ---- Go ---------------------------------------------------------------------------
+  fill(load('cams.fill') === '1');
+  buildList(hash.has('id') ? +hash.get('id') : +load('cams.cur'));
+  show(idx);
+  locate();
+  if (!load('cams.helped')) { help(true); store('cams.helped', '1'); }
+})();
+</script>
+</body>
+</html>
