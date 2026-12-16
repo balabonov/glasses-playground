@@ -76,7 +76,7 @@
   Info only, not for safety decisions.</span>
 </div>
 <div id="attr">Radar: Iowa Env. Mesonet / NWS · Map © OpenStreetMap contributors<span id="cartoAttr" hidden>, © CARTO</span></div>
-<script src="../lib/geo.js?v=1"></script>
+<script src="../lib/geo.js?v=2"></script>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------
@@ -123,19 +123,20 @@
   else {
     const last = GlassesGeo.last();
     if (last) baseLabel = `Last fix ${GlassesGeo.ago(last.t)}`;
+    baseLabel += ' · locating';
     setCenter(...(last ? [last.lat, last.lon] : [FALLBACK.lat, FALLBACK.lon]), baseLabel);
   }
   function onFix(f) {
     // Only rebuild the tiles when we've moved enough to notice (~1/8 of the view).
     const moved = Math.abs(px(f.lat, f.lon).x - px(center.lat, center.lon).x) > innerWidth / 8
                || Math.abs(px(f.lat, f.lon).y - px(center.lat, center.lon).y) > innerHeight / 8;
-    baseLabel = 'Last fix';
-    setCenter(f.lat, f.lon, 'GPS' + GlassesGeo.accText(f.acc), !moved);
+    setCenter(f.lat, f.lon, GlassesGeo.fixText(f), !moved);
   }
-  function onLost(why) { source = `${baseLabel} · ${why}`; showWhere(); }
+  // The helper builds the whole label, e.g. "Last fix 12 min ago · phone slow to answer, retrying".
+  function onLost(label) { source = label; showWhere(); }
   function locate() {
     if (fixed || demo) return;
-    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost });
+    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost, fallback: FALLBACK.name });
   }
 
   function setCenter(lat, lon, why, labelOnly) {
