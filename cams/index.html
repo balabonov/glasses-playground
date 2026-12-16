@@ -55,7 +55,7 @@
 </div>
 <div id="attr">Images: MDOT Mi Drive</div>
 <script src="cams.js"></script>
-<script src="../lib/geo.js?v=1"></script>
+<script src="../lib/geo.js?v=2"></script>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------------------
@@ -163,10 +163,11 @@
     // A big jump (e.g. first real fix after starting from Flint) goes to the nearest cam.
     if (moved) { buildList(far ? null : list[idx]?.id); show(idx); } else showPos();
   }
-  function onLost(why) { gpsNote = why; showPos(); }
+  // The helper's label reads "Last fix 12 min ago · why" (or "Flint · why").
+  function onLost(label) { gpsNote = label.replace(/^Last fix /, 'fix '); showPos(); }
   function locate() {
     if (routeIds.length || pinned) return;
-    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost });
+    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost, fallback: 'Flint' });
   }
 
   // ---- Input: Neural Band arrives as arrow keys / Enter, wheel, or taps -----------------

@@ -108,7 +108,7 @@
   <small>Info only. Don't read this while driving.</small>
 </div>
 <div id="attr" style="display:none">Traffic © TomTom · Map © OpenStreetMap contributors</div>
-<script src="../lib/geo.js?v=1"></script>
+<script src="../lib/geo.js?v=2"></script>
 <script>
 (() => {
   // ---- Config ----------------------------------------------------------------
@@ -328,9 +328,11 @@
   function locWarning() {
     if (onGps()) return '';
     const why = source.split(' · ')[1] || 'waiting for GPS';
-    const tip = /blocked/.test(why) ? " Allow Location in this app's menu > Permissions."
-      : ' Retrying on its own; check the Meta AI app has Location on your iPhone.';
-    return `Not on GPS (${why}): showing ${source.startsWith('Last fix') ? 'your last fix' : 'Flint'}.` + tip;
+    const tip = /blocked/.test(why) ? ''
+      : ' If this sticks, check the Meta AI app has Location on your iPhone.';
+    const showing = source.startsWith('Last fix') ? 'your last fix' : 'Flint';
+    if (why === 'locating') return `Finding GPS, showing ${showing} for now.`;
+    return `Not on GPS (${why}): showing ${showing}.` + tip;
   }
 
   // ---- Render: map -------------------------------------------------------------------
@@ -489,11 +491,12 @@
     // Refetch when we've moved a few miles from where we last fetched; otherwise just re-rank.
     if (!fetchedFrom || dist(fetchedFrom, me) > 3) refresh(); else render();
   }
-  function onFix(f) { baseLabel = 'Last fix'; setMe(f.lat, f.lon, 'GPS' + GlassesGeo.accText(f.acc)); }
-  function onLost(why) { source = `${baseLabel} · ${why}`; render(); }
+  function onFix(f) { setMe(f.lat, f.lon, GlassesGeo.fixText(f)); }
+  // The helper builds the whole label, e.g. "Last fix 12 min ago · phone slow to answer, retrying".
+  function onLost(label) { source = label; render(); }
   function locate() {
     if (pinned || demo) return;
-    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost });
+    if (geo) geo.retry(); else geo = GlassesGeo.start({ onFix, onLost, fallback: 'Flint (default)' });
   }
 
   // ---- Demo data (fake, around Flint) ------------------------------------------------------
@@ -591,7 +594,7 @@
   else if (demo) setMe(FALLBACK.lat, FALLBACK.lon, 'Demo: Flint');
   else {
     const last = GlassesGeo.last();
-    baseLabel = last ? `Last fix ${GlassesGeo.ago(last.t)}` : 'Flint (default)';
+    baseLabel = (last ? `Last fix ${GlassesGeo.ago(last.t)}` : 'Flint (default)') + ' · locating';
     setMe(...(last ? [last.lat, last.lon] : [FALLBACK.lat, FALLBACK.lon]), baseLabel);
   }
   if (view === 'map') overview(); else setView('list');
