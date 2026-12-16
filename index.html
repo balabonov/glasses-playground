@@ -3,207 +3,104 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=2,shrink-to-fit=no">
-<meta name="application-name" content="Playground">
-<meta name="description" content="Capability playground for Meta Ray-Ban Display: logs input and sensor events.">
-<title>Playground</title>
+<meta name="application-name" content="Glasses Apps">
+<meta name="description" content="Home launcher for Jeremy's Meta Ray-Ban Display web apps.">
+<title>Glasses Apps</title>
 <style>
-  /* Additive display: black is transparent, so use bright colors on black. */
-  :root { --fg:#fff; --dim:#9aa; --accent:#5ff; --warn:#fc5; --bad:#f77; }
+  /* Additive display: black is see-through, so bright text on black. */
+  :root { --fg:#fff; --dim:#9aa; --accent:#5ff; }
   * { box-sizing:border-box; }
-  html,body { margin:0; background:#000; color:var(--fg);
-    font:20px/1.25 system-ui,-apple-system,sans-serif; height:100%; }
-  body { display:flex; flex-direction:column; padding:12px; gap:8px; }
+  html,body { margin:0; background:#000; color:var(--fg); height:100%; overflow:hidden;
+    font:22px/1.25 system-ui,-apple-system,sans-serif; }
+  body { display:flex; flex-direction:column; padding:10px 12px; gap:8px; }
+  header { display:flex; align-items:baseline; gap:10px; }
   h1 { font-size:22px; margin:0; color:var(--accent); }
-  #status { font-size:16px; color:var(--dim); min-height:20px; }
-  #tabs { display:flex; gap:6px; flex-wrap:wrap; }
-  button { background:#000; color:var(--fg); border:2px solid #555; border-radius:10px;
-    font:inherit; font-size:17px; padding:6px 10px; }
-  button:focus, button:focus-visible { outline:none; border-color:var(--accent); color:var(--accent); }
-  #panel { flex:1; overflow:hidden; border-top:1px solid #333; padding-top:6px; }
-  .row { display:flex; justify-content:space-between; font-size:17px; }
-  .k { color:var(--dim); } .v { font-variant-numeric:tabular-nums; }
-  #log { font:15px/1.3 ui-monospace,Menlo,monospace; white-space:pre-wrap; }
-  .e-key{color:var(--accent)} .e-ptr{color:var(--warn)} .e-err{color:var(--bad)}
-  #big { font-size:44px; text-align:center; margin-top:40px; }
-  #pad { height:200px; border:2px dashed #444; border-radius:12px; touch-action:none;
-    display:flex; align-items:center; justify-content:center; color:var(--dim); font-size:16px; }
+  #clock { margin-left:auto; font-size:20px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  #apps { flex:1; overflow:hidden; display:flex; flex-direction:column; gap:6px; margin:0; padding:0; list-style:none; }
+  .app { display:flex; align-items:center; gap:12px; border:2px solid #333; border-radius:14px;
+    padding:8px 12px; color:var(--fg); text-decoration:none; outline:none; }
+  .app.sel { border-color:var(--accent); }
+  .app.sel .name { color:var(--accent); }
+  .ico { width:36px; text-align:center; font-size:26px; flex:none; }
+  .name { font-size:22px; font-weight:700; }
+  .sub { font-size:16px; color:var(--dim); }
+  footer { font-size:13px; color:#677; text-align:center; }
 </style>
 </head>
 <body>
-<h1>Glasses Playground</h1>
-<div id="status">Starting…</div>
-<div id="tabs">
-  <button data-tab="log">Input log</button>
-  <button data-tab="sensors">Sensors</button>
-  <button data-tab="text">Text size</button>
-  <button data-tab="drag">Drag pad</button>
-  <button id="speak">Speak</button>
-  <button id="clear">Clear</button>
-</div>
-<div id="panel"></div>
-
+<header><h1>Apps</h1><span id="clock"></span></header>
+<ul id="apps"></ul>
+<footer>Swipe to pick · pinch to open</footer>
 <script>
 (() => {
+  // To add an app: one line here. Paths are relative so this works on GitHub Pages and locally.
+  const APPS = [
+    { path: 'flint911/', icon: '🚨', name: 'Flint 911', sub: 'Genesee County incident log' },
+    { path: 'radar/',    icon: '🌧', name: 'Radar',     sub: 'Precip radar around you' },
+    { path: 'traffic/',  icon: '🚗', name: 'Traffic',   sub: 'Incidents and road speeds' },
+    { path: 'cams/',     icon: '📷', name: 'Cams',      sub: 'MDOT traffic cameras' },
+    { path: 'playground/', icon: '🧪', name: 'Playground', sub: 'Input and sensor logger' },
+  ];
+  const KEY = 'launcher.sel';
   const $ = s => document.querySelector(s);
-  const panel = $('#panel'), status = $('#status');
-  const t0 = performance.now();
-  const ts = () => ((performance.now() - t0) / 1000).toFixed(1).padStart(6);
-  const logLines = [];
-  const MAX = 14;
-  const sensor = {};           // latest sensor values
-  const seen = {};             // which APIs exist
-  let tab = 'log';
+  const list = $('#apps');
+  const load = () => { try { return +localStorage.getItem(KEY) || 0; } catch { return 0; } };
+  const save = v => { try { localStorage.setItem(KEY, v); } catch {} };
 
-  // Persisted launch counter (tests localStorage).
-  let launches = 0;
-  try { launches = +(localStorage.getItem('launches') || 0) + 1;
-        localStorage.setItem('launches', launches); }
-  catch (e) { launches = 'n/a'; }
+  list.innerHTML = APPS.map((a, i) =>
+    `<li><a class="app" href="${a.path}" data-i="${i}">
+      <span class="ico" aria-hidden="true">${a.icon}</span>
+      <span><div class="name">${a.name}</div><div class="sub">${a.sub}</div></span>
+    </a></li>`).join('');
+  const cards = [...list.querySelectorAll('.app')];
 
-  function log(msg, cls = '') {
-    logLines.unshift({ t: ts(), msg, cls });
-    if (logLines.length > MAX) logLines.length = MAX;
-    if (tab === 'log') render();
+  // Start on the app opened last, so back + pinch reopens it.
+  let sel = Math.min(load(), APPS.length - 1);
+  function select(i) {
+    sel = (i + APPS.length) % APPS.length;   // wrap, so one direction reaches everything
+    cards.forEach((c, n) => c.classList.toggle('sel', n === sel));
+    cards[sel].focus({ preventScroll: true });
+    cards[sel].scrollIntoView({ block: 'nearest' });
   }
+  function open() { save(sel); location.href = cards[sel].href; }
+  select(sel);
 
-  // ---------- Input: log everything the runtime gives us ----------
-  ['keydown','keyup'].forEach(type => addEventListener(type, e => {
-    log(`${type} key="${e.key}" code="${e.code}" kc=${e.keyCode}`, 'e-key');
-  }, true));
-  ['pointerdown','pointerup','click','wheel','contextmenu'].forEach(type =>
-    addEventListener(type, e => {
-      const extra = e.pointerType ? ` ${e.pointerType}` : '';
-      const d = type === 'wheel' ? ` dx=${e.deltaX|0} dy=${e.deltaY|0}` : '';
-      log(`${type}${extra}${d} @${e.clientX|0},${e.clientY|0}`, 'e-ptr');
-    }, true));
-  ['touchstart','touchend'].forEach(type =>
-    addEventListener(type, e => log(`${type} n=${e.touches.length}`, 'e-ptr'), { capture:true, passive:true }));
-  addEventListener('focusin', e => {
-    const el = e.target;
-    log(`focus → ${el.dataset.tab || el.id || el.tagName}`);
+  // Neural Band arrives as arrow keys + Enter (per Meta docs); wheel, touch and
+  // clicks also handled, matching the other pages.
+  addEventListener('keydown', e => {
+    const k = e.key;
+    if (k === 'ArrowDown' || k === 'ArrowRight') select(sel + 1);
+    else if (k === 'ArrowUp' || k === 'ArrowLeft') select(sel - 1);
+    else if (k === 'Enter' || k === ' ') open();
+    else return;   // leave Escape alone so the system can close the launcher
+    e.preventDefault();
   });
-  document.addEventListener('visibilitychange', () => log(`visibility=${document.visibilityState}`));
-  addEventListener('resize', () => log(`resize ${innerWidth}x${innerHeight}`));
-  addEventListener('error', e => log(`error: ${e.message}`, 'e-err'));
-
-  // ---------- Sensors ----------
-  const f = n => n == null ? '–' : (+n).toFixed(1);
-
-  function startOrientation() {
-    seen.orientation = 'DeviceOrientationEvent' in window;
-    if (!seen.orientation) return;
-    addEventListener('deviceorientation', e => {
-      sensor.ori = `α${f(e.alpha)} β${f(e.beta)} γ${f(e.gamma)}`;
-      if (tab === 'sensors') render();
-    });
-  }
-  function startMotion() {
-    seen.motion = 'DeviceMotionEvent' in window;
-    if (!seen.motion) return;
-    addEventListener('devicemotion', e => {
-      const a = e.accelerationIncludingGravity || {};
-      sensor.acc = `x${f(a.x)} y${f(a.y)} z${f(a.z)}`;
-      const r = e.rotationRate || {};
-      sensor.rot = `α${f(r.alpha)} β${f(r.beta)} γ${f(r.gamma)}`;
-    });
-  }
-  function startWrist() {
-    seen.wrist = 'RelativeOrientationSensor' in window;
-    if (!seen.wrist) return;
-    try {
-      const s = new RelativeOrientationSensor({ frequency: 30 });
-      s.addEventListener('reading', () => {
-        sensor.wrist = s.quaternion.map(q => q.toFixed(2)).join(' ');
-        if (tab === 'sensors') render();
-      });
-      s.addEventListener('error', e => log(`wrist sensor: ${e.error.name}`, 'e-err'));
-      s.start();
-    } catch (e) { log(`wrist sensor: ${e.message}`, 'e-err'); }
-  }
-  function startGeo() {
-    seen.geo = 'geolocation' in navigator;
-    if (!seen.geo) return;
-    navigator.geolocation.watchPosition(
-      p => { sensor.geo = `${p.coords.latitude.toFixed(4)}, ${p.coords.longitude.toFixed(4)} ±${p.coords.accuracy|0}m`;
-             if (tab === 'sensors') render(); },
-      e => { sensor.geo = `error ${e.code}: ${e.message}`; },
-      { enableHighAccuracy: true, timeout: 20000, maximumAge: 5000 });
-  }
-  async function startBattery() {
-    seen.battery = 'getBattery' in navigator;
-    if (!seen.battery) return;
-    try {
-      const b = await navigator.getBattery();
-      const upd = () => sensor.batt = `${Math.round(b.level*100)}%${b.charging ? ' ⚡' : ''}`;
-      upd(); b.addEventListener('levelchange', upd); b.addEventListener('chargingchange', upd);
-    } catch (e) { sensor.batt = 'error'; }
-  }
-
-  // Some runtimes gate motion behind an explicit permission request from a user gesture.
-  async function requestSensorPermission() {
-    for (const C of [window.DeviceOrientationEvent, window.DeviceMotionEvent]) {
-      if (C && typeof C.requestPermission === 'function') {
-        try { log(`permission: ${await C.requestPermission()}`); } catch (e) { log(`permission: ${e.message}`, 'e-err'); }
-      }
-    }
-  }
-
-  // ---------- Views ----------
-  const row = (k, v) => `<div class="row"><span class="k">${k}</span><span class="v">${v ?? '–'}</span></div>`;
-  const views = {
-    log: () => `<div id="log">${logLines.length ? logLines.map(l =>
-      `<span class="${l.cls}">${l.t} ${l.msg}</span>`).join('\n')
-      : 'Tap, swipe, pinch, or use the Neural Band.\nEvery event shows up here.'}</div>`,
-    sensors: () => [
-      row('Head orientation', seen.orientation ? sensor.ori : 'not available'),
-      row('Accel (w/ gravity)', seen.motion ? sensor.acc : 'not available'),
-      row('Rotation rate', seen.motion ? sensor.rot : 'not available'),
-      row('Wrist quaternion', seen.wrist ? sensor.wrist : 'not available'),
-      row('GPS (via phone)', seen.geo ? (sensor.geo || 'waiting…') : 'not available'),
-      row('Battery', seen.battery ? sensor.batt : 'not available'),
-      row('Viewport', `${innerWidth}×${innerHeight} @${devicePixelRatio}x`),
-      row('Launches', launches),
-      row('Speech', 'speechSynthesis' in window ? 'yes' : 'no'),
-    ].join(''),
-    text: () => `<div style="font-size:14px">14px: quick brown fox</div>
-      <div style="font-size:18px">18px: quick brown fox</div>
-      <div style="font-size:24px">24px: quick brown fox</div>
-      <div style="font-size:32px">32px: brown fox</div>
-      <div style="font-size:44px;color:var(--accent)">44px: fox</div>
-      <div style="color:#666">dim grey: is this readable?</div>`,
-    drag: () => `<div id="pad">Drag here (pointer events)</div>`,
-  };
-
-  function render() {
-    panel.innerHTML = views[tab]();
-    status.textContent = `${tab} · ${innerWidth}×${innerHeight} · ${new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})}`;
-    if (tab === 'drag') {
-      const pad = $('#pad');
-      pad.addEventListener('pointermove', e => {
-        if (e.buttons) pad.textContent = `drag ${e.offsetX|0}, ${e.offsetY|0}`;
-      });
-    }
-  }
-
-  document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => {
-    tab = b.dataset.tab; render();
-    if (tab === 'sensors') requestSensorPermission();
-  }));
-  $('#clear').addEventListener('click', () => { logLines.length = 0; render(); });
-  $('#speak').addEventListener('click', () => {
-    if (!('speechSynthesis' in window)) return log('speechSynthesis missing', 'e-err');
-    const u = new SpeechSynthesisUtterance('Playground is working.');
-    u.onend = () => log('speech done'); u.onerror = e => log(`speech error ${e.error}`, 'e-err');
-    speechSynthesis.speak(u);
+  let wheelLock = 0;
+  addEventListener('wheel', e => {
+    e.preventDefault();
+    const now = Date.now(); if (now < wheelLock) return;
+    const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (Math.abs(d) > 2) { select(sel + (d > 0 ? 1 : -1)); wheelLock = now + 250; }
+  }, { passive: false });
+  let t0 = null;
+  addEventListener('touchstart', e => { t0 = e.touches[0]; }, { passive: true });
+  addEventListener('touchend', e => {
+    if (!t0) return; const t = e.changedTouches[0];
+    const dx = t.clientX - t0.clientX, dy = t.clientY - t0.clientY; t0 = null;
+    const d = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+    if (Math.abs(d) > 30) select(sel + (d < 0 ? 1 : -1));
+  }, { passive: true });
+  // A click that lands on a card opens that card (remember it first).
+  list.addEventListener('click', e => {
+    const c = e.target.closest('.app'); if (!c) return;
+    e.preventDefault(); sel = +c.dataset.i; open();
   });
+  // Coming back via the back gesture may restore this page from cache: re-sync the highlight.
+  addEventListener('pageshow', () => select(load()));
 
-  // Throttle sensor redraws a bit so the Bluetooth / display pipeline isn't flooded.
-  setInterval(() => { if (tab === 'sensors') render(); }, 500);
-
-  startOrientation(); startMotion(); startWrist(); startGeo(); startBattery();
-  render();
-  document.querySelector('[data-tab]').focus();
-  log(`ready · ${navigator.userAgent.slice(0, 60)}`);
+  const clock = $('#clock');
+  const tick = () => { clock.textContent = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
+  tick(); setInterval(tick, 10_000);
 })();
 </script>
 </body>
