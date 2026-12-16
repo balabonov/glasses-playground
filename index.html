@@ -39,13 +39,15 @@
     { path: 'radar/',    icon: '🌧', name: 'Radar',     sub: 'Precip radar around you' },
     { path: 'traffic/',  icon: '🚗', name: 'Traffic',   sub: 'Incidents and road speeds' },
     { path: 'cams/',     icon: '📷', name: 'Cams',      sub: 'MDOT traffic cameras' },
+    { path: 'gpstest/',  icon: '📍', name: 'GPS Test', sub: 'Location diagnostics' },
     { path: 'playground/', icon: '🧪', name: 'Playground', sub: 'Input and sensor logger' },
   ];
   const KEY = 'launcher.sel';
   const $ = s => document.querySelector(s);
   const list = $('#apps');
-  const load = () => { try { return +localStorage.getItem(KEY) || 0; } catch { return 0; } };
-  const save = v => { try { localStorage.setItem(KEY, v); } catch {} };
+  // Remember the last app by path, so adding or reordering apps doesn't shift it.
+  const load = () => { try { return Math.max(0, APPS.findIndex(a => a.path === localStorage.getItem(KEY))); } catch { return 0; } };
+  const save = i => { try { localStorage.setItem(KEY, APPS[i].path); } catch {} };
 
   list.innerHTML = APPS.map((a, i) =>
     `<li><a class="app" href="${a.path}" data-i="${i}">
@@ -55,7 +57,7 @@
   const cards = [...list.querySelectorAll('.app')];
 
   // Start on the app opened last, so back + pinch reopens it.
-  let sel = Math.min(load(), APPS.length - 1);
+  let sel = load();
   function select(i) {
     sel = (i + APPS.length) % APPS.length;   // wrap, so one direction reaches everything
     cards.forEach((c, n) => c.classList.toggle('sel', n === sel));
