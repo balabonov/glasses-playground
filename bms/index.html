@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=2,shrink-to-fit=no">
+<meta name="application-name" content="Building Live">
+<meta name="description" content="Live building (BMS) data on Meta Ray-Ban Display, via a Niagara relay or demo data.">
+<title>Building Live</title>
+<style>
+  /* Additive display: black renders as transparent. Bright on black only. */
+  :root { --fg:#fff; --dim:#8a9; --accent:#5ef; --ok:#5f9; --warn:#fc4; --bad:#f66; --line:#2a3a3a; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:#000; color:var(--fg); height:100%;
+    font:20px/1.2 system-ui,-apple-system,sans-serif; overflow:hidden; }
+  body { display:flex; flex-direction:column; padding:14px; gap:10px; }
+  header { display:flex; align-items:center; gap:10px; }
+  #site { font-size:22px; font-weight:600; color:var(--accent); flex:1;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #clock { font-size:18px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  #dot { width:12px; height:12px; border-radius:50%; background:#555; flex:none; }
+  #dot.live { background:var(--ok); } #dot.demo { background:var(--warn); } #dot.err { background:var(--bad); }
+  #banner { display:none; border:2px solid var(--bad); color:var(--bad); border-radius:10px;
+    padding:6px 10px; font-size:18px; font-weight:600; }
+  #banner.on { display:block; animation:pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity:.45; } }
+  main { flex:1; min-height:0; }
+  button { font:inherit; color:var(--fg); background:#000; border:2px solid var(--line);
+    border-radius:14px; text-align:left; cursor:pointer; }
+  button:focus, button:focus-visible { outline:none; border-color:var(--accent); }
+  /* Grid of tiles */
+  #grid { display:grid; grid-template-columns:1fr 1fr; grid-auto-rows:1fr; gap:10px; height:100%; }
+  .tile { padding:8px 12px; display:flex; flex-direction:column; justify-content:space-between; min-height:0; }
+  .tile .n { font-size:16px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tile .v { font-size:34px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .tile .v small { font-size:16px; color:var(--dim); font-weight:400; margin-left:4px; }
+  .tile svg { width:100%; height:26px; display:block; }
+  .alarm { border-color:var(--bad); } .alarm .v { color:var(--bad); }
+  .high .v, .low .v { color:var(--warn); }
+  .stale .v { color:#666; }
+  /* Detail */
+  #detail { display:flex; flex-direction:column; height:100%; gap:8px; }
+  #detail .n { font-size:22px; color:var(--dim); }
+  #detail .v { font-size:84px; font-weight:700; font-variant-numeric:tabular-nums; line-height:1; }
+  #detail .v small { font-size:28px; color:var(--dim); font-weight:400; margin-left:6px; }
+  #detail .meta { font-size:17px; color:var(--dim); display:flex; justify-content:space-between; }
+  #detail svg { width:100%; flex:1; min-height:0; }
+  #detail .nav { display:flex; gap:10px; }
+  #detail .nav button { flex:1; text-align:center; padding:8px; font-size:18px; }
+  footer { display:flex; gap:10px; font-size:15px; color:var(--dim); align-items:center; }
+  footer span { flex:1; }
+  footer button { font-size:15px; padding:4px 10px; border-radius:10px; }
+  /* Settings */
+  #settings { display:flex; flex-direction:column; gap:10px; font-size:17px; }
+  #settings input { font:inherit; color:var(--fg); background:#000; border:2px solid var(--line);
+    border-radius:10px; padding:8px; width:100%; }
+  #settings input:focus { outline:none; border-color:var(--accent); }
+  #settings .row { display:flex; gap:10px; } #settings .row button { flex:1; text-align:center; padding:8px; }
+  .hint { color:var(--dim); font-size:15px; }
+</style>
+</head>
+<body>
+<header><div id="dot"></div><div id="site">Building Live</div><div id="clock"></div></header>
+<div id="banner"></div>
+<main id="main"></main>
+<footer><span id="status">Starting…</span><button id="gear">Settings</button></footer>
+
+<script>
+(() => {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const main = $('#main'), statusEl = $('#status'), dot = $('#dot');
+  const HIST = 90;                 // samples kept per point for sparklines
+  const POLL_MS = 5000;
+  const STALE_MS = 30000;
+  const DEMO_MS = 2000;            // demo ticks faster so it feels alive
+  let sampleMs = POLL_MS;          // spacing of history samples (relay reports its own)
+
+  // ---------- Config: URL hash (#relay=...&token=...) overrides, then saved ----------
+  const store = {
+    get(k) { try { return localStorage.getItem('bms.' + k) || ''; } catch { return ''; } },
+    set(k, v) { try { v ? localStorage.setItem('bms.' + k, v) : localStorage.removeItem('bms.' + k); } catch {} },
+  };
+  const hash = new URLSearchParams(location.hash.slice(1));
+  if (hash.has('relay')) store.set('relay', hash.get('relay').replace(/\/+$/, ''));
+  if (hash.has('token')) store.set('token', hash.get('token'));
+  if (hash.has('demo')) store.set('relay', '');
+  if (hash.size) history.replaceState(null, '', location.pathname); // keep token out of the visible URL
+  // A new #relay=… link while the app is open: reload so it takes effect.
+  addEventListener('hashchange', () => { if (/relay=|token=|demo/.test(location.hash)) location.reload(); });
+  const cfg = { relay: store.get('relay'), token: store.get('token') };
+
+  // ---------- State ----------
+  let points = [];                 // [{id,name,unit,value,display,status,lo,hi,hist:[], ts}]
+  let site = 'Building Live';
+  let mode = cfg.relay ? 'live' : 'demo';
+  let lastOk = 0, failures = 0, view = 'grid', sel = 0, spokenAlarms = new Set();
+
+  // ---------- Demo building: plausible values, slow drift, an occasional alarm ----------
+  const demo = (() => {
+    const defs = [
+      { id:'oat',  name:'Outside Air',      unit:'°F',  base:41,   amp:6,   noise:.3,  lo:-10, hi:105 },
+      { id:'sat',  name:'AHU-1 Supply Air', unit:'°F',  base:55,   amp:1.5, noise:.4,  lo:50,  hi:60 },
+      { id:'z3',   name:'Zone 3 Temp',      unit:'°F',  base:71.5, amp:1,   noise:.15, lo:68,  hi:76 },
+      { id:'co2',  name:'Zone 3 CO₂',       unit:'ppm', base:620,  amp:180, noise:15,  lo:0,   hi:1000, dp:0 },
+      { id:'chws', name:'CHW Supply',       unit:'°F',  base:44,   amp:.8,  noise:.2,  lo:40,  hi:48 },
+      { id:'kw',   name:'Building Demand',  unit:'kW',  base:312,  amp:60,  noise:6,   lo:0,   hi:450, dp:0 },
+    ];
+    const t0 = Date.now();
+    let spikeUntil = 0, spikeId = null;
+    function sample(d, t) {
+      const phase = (t - t0) / 1000 / 240;               // ~4-min "day" so motion is visible
+      let v = d.base + d.amp * Math.sin(phase * 2 * Math.PI + d.base) + (Math.random() - .5) * 2 * d.noise;
+      if (spikeId === d.id && t < spikeUntil) v = d.hi + (d.hi - d.lo) * .06 + Math.random() * d.noise;
+      return v;
+    }
+    function read() {
+      const t = Date.now();
+      if (t > spikeUntil && Math.random() < .015) {       // roughly one alarm every few minutes
+        spikeId = ['co2', 'z3', 'sat'][Math.floor(Math.random() * 3)];
+        spikeUntil = t + 25000;
+      }
+      return { site: 'Demo Tower (simulated)', points: defs.map(d => {
+        const v = sample(d, t);
+        return { id:d.id, name:d.name, unit:d.unit, value:+v.toFixed(d.dp ?? 1), lo:d.lo, hi:d.hi,
+                 status: v > d.hi || v < d.lo ? 'alarm' : 'ok' };
+      }) };
+    }
+    function backfill() {                                // so sparklines aren't empty at launch
+      const out = {};
+      for (let i = HIST; i > 0; i--) {
+        const t = Date.now() - i * DEMO_MS;
+        defs.forEach(d => (out[d.id] ??= []).push(+sample(d, t).toFixed(d.dp ?? 1)));
+      }
+      return out;
+    }
+    return { read, backfill };
+  })();
+
+  // ---------- Data merge ----------
+  function merge(payload) {
+    site = payload.site || site;
+    sampleMs = mode === 'demo' ? DEMO_MS : (payload.pollMs || POLL_MS);
+    const now = Date.now();
+    const byId = Object.fromEntries(points.map(p => [p.id, p]));
+    points = payload.points.map(np => {
+      const old = byId[np.id];
+      const hist = old ? old.hist : (np.hist ? np.hist.slice(-HIST) : []);
+      if (old && typeof np.value === 'number') { hist.push(np.value); if (hist.length > HIST) hist.shift(); }
+      else if (!old && !np.hist && typeof np.value === 'number') hist.push(np.value);
+      return { ...np, hist, ts: now };
+    });
+  }
+
+  async function poll() {
+    if (mode === 'demo') {
+      if (!points.length) {
+        const bf = demo.backfill(), first = demo.read();
+        first.points.forEach(p => p.hist = bf[p.id]);
+        merge(first);
+      } else merge(demo.read());
+      lastOk = Date.now(); failures = 0;
+      return;
+    }
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 8000);
+      const r = await fetch(`${cfg.relay}/points`, {
+        headers: { Authorization: `Bearer ${cfg.token}` }, signal: ctl.signal, cache: 'no-store' });
+      clearTimeout(timer);
+      if (r.status === 401) throw new Error('token rejected');
+      if (!r.ok) throw new Error(`relay HTTP ${r.status}`);
+      merge(await r.json());
+      lastOk = Date.now(); failures = 0;
+    } catch (e) {
+      failures++;
+      statusEl.textContent = `Relay: ${e.name === 'AbortError' ? 'timeout' : e.message}`;
+    }
+  }
+
+  // ---------- Rendering ----------
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+  function fmt(p) {
+    if (typeof p.value === 'number') {
+      const dp = Math.abs(p.value) >= 100 ? 0 : 1;
+      return `${p.value.toFixed(dp)}<small>${esc(p.unit)}</small>`;
+    }
+    if (typeof p.value === 'boolean') return p.value ? 'ON' : 'OFF';
+    if (p.value == null && p.status === 'down') return '<small>offline</small>';
+    return esc(p.display ?? p.value ?? '–');
+  }
+  function cls(p) {
+    if (Date.now() - p.ts > STALE_MS || p.status === 'stale' || p.status === 'down') return 'stale';
+    if (p.status === 'alarm' || p.status === 'fault') return 'alarm';
+    if (typeof p.value === 'number' && p.hi != null && p.value > p.hi) return 'high';
+    if (typeof p.value === 'number' && p.lo != null && p.value < p.lo) return 'low';
+    return '';
+  }
+  function spark(hist, w, h, color, band) {
+    const vals = hist.filter(v => typeof v === 'number');
+    if (vals.length < 2) return `<svg viewBox="0 0 ${w} ${h}"></svg>`;
+    let mn = Math.min(...vals), mx = Math.max(...vals);
+    if (mx - mn < 1e-6) { mn -= 1; mx += 1; }
+    const pad = (mx - mn) * .1; mn -= pad; mx += pad;
+    const x = i => (i / (vals.length - 1)) * w, y = v => h - ((v - mn) / (mx - mn)) * h;
+    const d = vals.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+    let extra = '';
+    if (band) {                       // dashed lines at the alarm limits, when they're in view
+      for (const lim of [band.lo, band.hi]) if (lim != null && lim > mn && lim < mx)
+        extra += `<line x1="0" x2="${w}" y1="${y(lim)}" y2="${y(lim)}" stroke="#a55" stroke-dasharray="6 6" stroke-width="1.5"/>`;
+      extra += `<text x="${w}" y="14" fill="#8a9" font-size="14" text-anchor="end">${+mx.toFixed(1)}</text>
+                <text x="${w}" y="${h - 2}" fill="#8a9" font-size="14" text-anchor="end">${+mn.toFixed(1)}</text>`;
+    }
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${extra}<path d="${d}" fill="none" stroke="${color}" stroke-width="${band ? 3 : 2}" vector-effect="non-scaling-stroke"/></svg>`;
+  }
+  const colorFor = c => c === 'alarm' ? '#f66' : c === 'high' || c === 'low' ? '#fc4' : c === 'stale' ? '#555' : '#5ef';
+
+  function renderGrid() {
+    // Patch in place when the tile set is unchanged, so Neural Band focus isn't lost on every poll.
+    let grid = $('#grid');
+    const ids = points.map(p => p.id).join('|');
+    if (!grid || grid.dataset.ids !== ids) {
+      const focusedIdx = document.activeElement?.dataset?.i;
+      main.innerHTML = `<div id="grid" data-ids="${esc(ids)}">${points.slice(0, 6).map((p, i) =>
+        `<button class="tile" data-i="${i}"><div class="n"></div><div class="v"></div><div class="s"></div></button>`).join('')}</div>`;
+      grid = $('#grid');
+      grid.querySelectorAll('.tile').forEach(b => b.addEventListener('click', () => openDetail(+b.dataset.i)));
+      (grid.querySelector(`[data-i="${focusedIdx ?? sel}"]`) || grid.querySelector('.tile'))?.focus();
+    }
+    grid.querySelectorAll('.tile').forEach(b => {
+      const p = points[+b.dataset.i], c = cls(p);
+      b.className = `tile ${c}`;
+      b.querySelector('.n').textContent = p.name;
+      b.querySelector('.v').innerHTML = fmt(p);
+      b.querySelector('.s').innerHTML = spark(p.hist, 240, 26, colorFor(c));
+    });
+  }
+
+  function renderDetail() {
+    const p = points[sel];
+    if (!p) return showGrid();
+    const c = cls(p);
+    const mins = Math.round(p.hist.length * sampleMs / 60000);
+    const vals = p.hist.filter(v => typeof v === 'number');
+    const range = vals.length ? `${Math.min(...vals).toFixed(1)} – ${Math.max(...vals).toFixed(1)}` : '–';
+    const statusTxt = c === 'alarm' ? 'ALARM' : c === 'stale' ? 'STALE' : c === 'high' ? 'HIGH' : c === 'low' ? 'LOW' : 'OK';
+    if (!$('#detail')) {
+      main.innerHTML = `<div id="detail"><div class="n"></div><div class="v"></div><div class="meta"></div>
+        <div class="chart" style="flex:1;min-height:0;display:flex"></div>
+        <div class="nav"><button id="prev">◀ Prev</button><button id="back">Back</button><button id="next">Next ▶</button></div></div>`;
+      $('#prev').onclick = () => step(-1);
+      $('#next').onclick = () => step(1);
+      $('#back').onclick = () => history.back();
+      $('#next').focus();
+    }
+    const d = $('#detail');
+    d.querySelector('.n').textContent = `${p.name}  ·  ${sel + 1}/${points.length}`;
+    d.querySelector('.v').innerHTML = fmt(p);
+    d.querySelector('.v').style.color = colorFor(c) === '#5ef' ? '' : colorFor(c);
+    d.querySelector('.meta').innerHTML = `<span>${statusTxt}</span><span>last ${mins || '<1'} min: ${range}</span>`;
+    d.querySelector('.chart').innerHTML = spark(p.hist, 560, 220, colorFor(c), { lo: p.lo, hi: p.hi });
+  }
+
+  function step(dir) { sel = (sel + dir + points.length) % points.length; renderDetail(); }
+  function openDetail(i) { sel = i; view = 'detail'; history.pushState({ v:'detail' }, ''); main.innerHTML = ''; render(); }
+  function showGrid() { view = 'grid'; main.innerHTML = ''; render(); }
+
+  function renderSettings() {
+    main.innerHTML = `<div id="settings">
+      <div>Relay URL</div><input id="relay" type="url" placeholder="https://….trycloudflare.com" value="${esc(cfg.relay)}">
+      <div>Access token</div><input id="token" type="text" autocomplete="off" value="${esc(cfg.token)}">
+      <div class="row"><button id="save">Save &amp; connect</button><button id="demo">Demo mode</button></div>
+      <div class="row"><button id="close">Back</button></div>
+      <div class="hint">Tip: open this app once with #relay=…&amp;token=… in the URL and it remembers both.</div></div>`;
+    $('#save').onclick = () => { cfg.relay = $('#relay').value.trim().replace(/\/+$/, ''); cfg.token = $('#token').value.trim();
+      store.set('relay', cfg.relay); store.set('token', cfg.token); switchMode(cfg.relay ? 'live' : 'demo'); history.back(); };
+    $('#demo').onclick = () => { cfg.relay = ''; store.set('relay', ''); switchMode('demo'); history.back(); };
+    $('#close').onclick = () => history.back();
+    $('#save').focus();
+  }
+
+  function render() {
+    $('#site').textContent = site;
+    dot.className = mode === 'demo' ? 'demo' : (Date.now() - lastOk < STALE_MS ? 'live' : 'err');
+
+    const alarms = points.filter(p => cls(p) === 'alarm');
+    const banner = $('#banner');
+    banner.className = alarms.length ? 'on' : '';
+    banner.textContent = alarms.length ? `⚠ ${alarms.map(p => p.name).join(', ')}` : '';
+    announce(alarms);
+
+    if (view === 'settings') { if (!$('#settings')) renderSettings(); }
+    else if (!points.length) main.innerHTML = `<div class="hint" style="margin-top:40px;text-align:center">Connecting to relay…</div>`;
+    else if (view === 'detail') renderDetail();
+    else renderGrid();
+
+    if (mode === 'demo') statusEl.textContent = 'Demo data · open Settings to connect';
+    else if (failures === 0) statusEl.textContent = `Live · updated ${new Date(lastOk).toLocaleTimeString([], { hour:'numeric', minute:'2-digit', second:'2-digit' })}`;
+  }
+
+  // Speak each new alarm once (glasses speaker). Silently skipped if speech isn't available.
+  function announce(alarms) {
+    const now = new Set(alarms.map(p => p.id));
+    for (const p of alarms) if (!spokenAlarms.has(p.id) && 'speechSynthesis' in window) {
+      try { speechSynthesis.speak(new SpeechSynthesisUtterance(`Alarm. ${p.name}, ${typeof p.value === 'number' ? p.value.toFixed(0) : ''} ${p.unit === '°F' ? 'degrees' : p.unit || ''}`)); } catch {}
+    }
+    spokenAlarms = now;
+  }
+
+  function switchMode(m) { mode = m; points = []; failures = 0; lastOk = 0; poll().then(render); }
+
+  // ---------- Navigation ----------
+  // Back (system back / Escape) pops from detail or settings to the grid.
+  addEventListener('popstate', () => { if (view !== 'grid') showGrid(); });
+  $('#gear').addEventListener('click', () => { if (view === 'settings') return; view = 'settings'; history.pushState({ v:'settings' }, ''); main.innerHTML = ''; render(); });
+  // In detail view, left/right swipes (arrow keys) page between points.
+  addEventListener('keydown', e => {
+    if (view !== 'detail') return;
+    if (e.key === 'ArrowLeft') { step(-1); e.preventDefault(); }
+    if (e.key === 'ArrowRight') { step(1); e.preventDefault(); }
+  });
+
+  setInterval(() => { $('#clock').textContent = new Date().toLocaleTimeString([], { hour:'numeric', minute:'2-digit' }); }, 1000);
+  // Poll faster in demo so it feels alive; stop when hidden to save glasses battery.
+  async function loop() {
+    if (document.visibilityState === 'visible') { await poll(); render(); }
+    setTimeout(loop, mode === 'demo' ? DEMO_MS : POLL_MS * Math.min(1 + failures, 6));
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') poll().then(render); });
+  loop();
+})();
+</script>
+</body>
+</html>
